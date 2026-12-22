@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="106" viewBox="0 0 1200 106" role="img" aria-label="Read your feed without losing your place.">
+  <defs><linearGradient id="fbg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#282828"/><stop offset="1" stop-color="#31302f"/></linearGradient></defs>
+  <rect width="1200" height="106" rx="14" fill="url(#fbg)"/>
+  <rect x="1" y="1" width="1198" height="104" rx="13" fill="none" stroke="#3c3836" stroke-width="2"/>
+  <rect x="52" y="47" width="12" height="12" rx="3" fill="#d3869b"/>
+  <rect x="68" y="50" width="5" height="5" rx="1.5" fill="#d3869b" opacity="0.55"/>
+  <rect x="1136" y="47" width="12" height="12" rx="3" fill="#d3869b"/>
+  <rect x="1127" y="50" width="5" height="5" rx="1.5" fill="#d3869b" opacity="0.55"/>
+  <text x="600" y="61" text-anchor="middle" font-family="Inter, Segoe UI, -apple-system, DejaVu Sans, sans-serif" font-size="19" font-style="italic" font-weight="500" fill="#d3869b">&#12300; Read your feed without losing your place. &#12301;</text>
+</svg>

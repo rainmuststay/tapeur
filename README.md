@@ -1,27 +1,29 @@
+<div align="center"><img src="docs/banner.svg" width="100%" alt="tapeur"/></div>
+
 <div align="center">
 
-<img src="docs/feed-v0.4.0.png" width="760" alt="Tapeur showing an offline sample timeline">
-
-<h1>tapeur</h1>
-
-<p><strong>A native X timeline for Linux. Rust, egui and libmpv — no browser tabs, no API bill.</strong></p>
-
-[![latest release](https://img.shields.io/github/v/release/Mayvhen/tapeur?color=d3869b&label=release)](https://github.com/Mayvhen/tapeur/releases/latest)
-![tests](https://img.shields.io/badge/tests-100%20offline%20%C2%B7%201%20ignored-d3869b)
-![rust](https://img.shields.io/badge/rust-stable-d3869b)
-![platform](https://img.shields.io/badge/platform-linux-d3869b)
-
-Home · Following · Search · Bookmarks · Profiles · Threads · Messages · Composer · Photos · Video · GIF
+![Linux](https://img.shields.io/badge/Linux-d3869b?style=for-the-badge) ![Rust](https://img.shields.io/badge/Rust-7caea3?style=for-the-badge) ![libmpv](https://img.shields.io/badge/libmpv-f1e9da?style=for-the-badge)
 
 </div>
 
-Tapeur draws X in a native window: warm dark surfaces, a 300px sidebar, rounded-square avatars and a full-width feed that keeps your place. Media is fetched and decoded locally, video plays through libmpv, and every X interaction is either a documented Web Intent or an explicit, opt-in API call you authorize yourself.
+**tapeur** brings your X timeline to a native Linux window. Open a thread, play a video, then go back to the same spot in your feed.
 
-It started as a personal experiment: how much of X can be rebuilt as a real desktop app without shipping a browser? Every version below was built and published, in order, as it happened.
+<div align="center"><img src="docs/feed-v0.4.0.png" width="760" alt="Tapeur showing an offline sample timeline"></div>
 
-## Install
+<table>
+<tr>
+<td width="33%" align="center" valign="top"><h3>Explore offline</h3><p>Run <code>--sample</code> for a fictional feed without signing in.</p></td>
+<td width="33%" align="center" valign="top"><h3>Read</h3><p>Browse Home, Following, profiles, threads and bookmarks.</p></td>
+<td width="33%" align="center" valign="top"><h3>Watch</h3><p>Play video with libmpv and open full photos without cropping.</p></td>
+</tr>
+</table>
 
-1. Open [Releases](https://github.com/Mayvhen/tapeur/releases) and grab the newest `linux-x86_64.bin` asset.
+<div align="center"><img src="docs/divider.svg" width="100%" alt=""/></div>
+
+<a name="install"></a>
+<div align="center"><img src="docs/title-install.svg" alt="Install"/></div>
+
+1. Open [Releases](https://github.com/rainmuststay/tapeur/releases) and grab the newest `linux-x86_64.bin` asset.
 2. Make it executable and run it:
 
 ```sh
@@ -33,7 +35,10 @@ chmod +x tapeur-v0.9.4-linux-x86_64.bin
 
 **Runtime libraries:** GTK4, WebKitGTK 6.0, libsoup 3, OpenSSL, libdbus, libmpv and a desktop Secret Service for remembered sign-in. This is not a static binary; see [Build](#build).
 
-## What it does
+<div align="center"><img src="docs/divider.svg" width="100%" alt=""/></div>
+
+<a name="what-it-does"></a>
+<div align="center"><img src="docs/title-features.svg" alt="Features"/></div>
 
 | | |
 |---|---|
@@ -66,18 +71,24 @@ chmod +x tapeur-v0.9.4-linux-x86_64.bin
 <sub>Offline sample fixtures from v0.4.0, not proof of live X compatibility.</sub>
 </div>
 
-## Signing in, without surprises
+<div align="center"><img src="docs/divider.svg" width="100%" alt=""/></div>
+
+<a name="signing-in-without-surprises"></a>
+<div align="center"><img src="docs/title-sign-in.svg" alt="Sign in"/></div>
 
 Tapeur never asks for your password and never receives your cookies.
 
-- **Free mode (default).** Likes, reposts, replies and quotes open [X Web Intents](https://docs.x.com/x-for-websites/web-intents/overview) in a reusable Tapeur window. The site and its confirmation controls stay visible; there is no hidden clicking or script injection. After a like or repost, switching back triggers one reader check — icons reflect the reader account, which may differ from the website account. No polling.
+- **Free mode (default).** Likes, reposts, replies and quotes open [X Web Intents](https://docs.x.com/x-for-websites/web-intents/overview) in a reusable Tapeur window. The site and its confirmation controls stay visible; there is no hidden clicking or script injection. After a like or repost, switching back triggers one reader check: icons reflect the reader account, which may differ from the website account. No polling.
 - **Optional saved profile.** Enable **Remember X on this device** once and Tapeur reopens X Home in later launches, using WebKit data under `$XDG_DATA_HOME/tapeur/x-web`. **Account → Forget saved X sign-in…** deletes it. This sign-in is separate from the reader and from your normal browser.
 - **Optional reader.** The separate legacy reader signs in through an ephemeral WebKit session and keeps only `auth_token`, `ct0` and the user agent in your desktop keyring.
 - **Optional official API.** Disabled for every run until you turn it on. Bring your own X Native App Client ID; requests may be billed to your developer project by X.
 
 Nothing in this repository contains a token, cookie, key, client secret, handle or saved session. Checked before publishing; the only sample identity is fictional.
 
-## Honest limits
+<div align="center"><img src="docs/divider.svg" width="100%" alt=""/></div>
+
+<a name="honest-limits"></a>
+<div align="center"><img src="docs/title-limits.svg" alt="Limits"/></div>
 
 - X's private web API is undocumented and can change without notice. Public discovery and offline tests do not prove authenticated access.
 - Free actions need you to confirm on X. Tapeur cannot verify a web write, so it may show a stale icon until the next reader check.
@@ -85,30 +96,36 @@ Nothing in this repository contains a token, cookie, key, client secret, handle 
 - 1920 × 1080 decode ceiling, 640 × 360 software-rendered playback per clip, 64 MiB per clip download, no HLS or DRM.
 - No notifications, no background polling, and GUI behaviour is verified only by headless tests.
 
-## Version history
+<div align="center"><img src="docs/divider.svg" width="100%" alt=""/></div>
+
+<a name="version-history"></a>
+<div align="center"><img src="docs/title-releases.svg" alt="Releases"/></div>
 
 Every release asset is the real build from that moment, published in order.
 
 | Version | Date | Milestone |
 |---|---|---|
-| [v0.1.0](https://github.com/Mayvhen/tapeur/releases/tag/v0.1.0) | 2026-12-12 | Earliest preserved build |
-| [v0.2.0](https://github.com/Mayvhen/tapeur/releases/tag/v0.2.0) | 2026-12-12 | Reader iteration |
-| [v0.3.0](https://github.com/Mayvhen/tapeur/releases/tag/v0.3.0) | 2026-12-12 | Dedicated X sign-in window |
-| [v0.4.0](https://github.com/Mayvhen/tapeur/releases/tag/v0.4.0) | 2026-12-13 | Photos, video and GIF playback |
-| [v0.4.1](https://github.com/Mayvhen/tapeur/releases/tag/v0.4.1) | 2026-12-13 | Session remembered in the keyring |
-| [v0.5.0](https://github.com/Mayvhen/tapeur/releases/tag/v0.5.0) | 2026-12-13 | Feed navigation and media interaction |
-| [v0.6.0](https://github.com/Mayvhen/tapeur/releases/tag/v0.6.0) | 2026-12-13 | Shared reply rows, original quality media |
-| [v0.7.0](https://github.com/Mayvhen/tapeur/releases/tag/v0.7.0) | 2026-12-13 | Profile tabs, linked text, motion |
-| [v0.8.0](https://github.com/Mayvhen/tapeur/releases/tag/v0.8.0) | 2026-12-13 | Relative ages, pinned controls, color emoji |
-| [v0.9.0](https://github.com/Mayvhen/tapeur/releases/tag/v0.9.0) | 2026-12-13 | Native composer, account switching, anchored updates |
-| [v0.9.1](https://github.com/Mayvhen/tapeur/releases/tag/v0.9.1) | 2026-12-13 | Free browser actions, explicit API opt-in |
-| [v0.9.2](https://github.com/Mayvhen/tapeur/releases/tag/v0.9.2) | 2026-12-13 | Isolated X-only web process |
-| [v0.9.3](https://github.com/Mayvhen/tapeur/releases/tag/v0.9.3) | 2026-12-14 | Reusable X window, optional saved profile |
-| [v0.9.4](https://github.com/Mayvhen/tapeur/releases/tag/v0.9.4) | 2026-12-14 | Complete photo previews, reader reaction refresh |
+| [v0.1.0](https://github.com/rainmuststay/tapeur/releases/tag/v0.1.0) | 2026-12-12 | Earliest preserved build |
+| [v0.2.0](https://github.com/rainmuststay/tapeur/releases/tag/v0.2.0) | 2026-12-12 | Reader iteration |
+| [v0.3.0](https://github.com/rainmuststay/tapeur/releases/tag/v0.3.0) | 2026-12-12 | Dedicated X sign-in window |
+| [v0.4.0](https://github.com/rainmuststay/tapeur/releases/tag/v0.4.0) | 2026-12-13 | Photos, video and GIF playback |
+| [v0.4.1](https://github.com/rainmuststay/tapeur/releases/tag/v0.4.1) | 2026-12-13 | Session remembered in the keyring |
+| [v0.5.0](https://github.com/rainmuststay/tapeur/releases/tag/v0.5.0) | 2026-12-13 | Feed navigation and media interaction |
+| [v0.6.0](https://github.com/rainmuststay/tapeur/releases/tag/v0.6.0) | 2026-12-13 | Shared reply rows, original quality media |
+| [v0.7.0](https://github.com/rainmuststay/tapeur/releases/tag/v0.7.0) | 2026-12-13 | Profile tabs, linked text, motion |
+| [v0.8.0](https://github.com/rainmuststay/tapeur/releases/tag/v0.8.0) | 2026-12-13 | Relative ages, pinned controls, color emoji |
+| [v0.9.0](https://github.com/rainmuststay/tapeur/releases/tag/v0.9.0) | 2026-12-13 | Native composer, account switching, anchored updates |
+| [v0.9.1](https://github.com/rainmuststay/tapeur/releases/tag/v0.9.1) | 2026-12-13 | Free browser actions, explicit API opt-in |
+| [v0.9.2](https://github.com/rainmuststay/tapeur/releases/tag/v0.9.2) | 2026-12-13 | Isolated X-only web process |
+| [v0.9.3](https://github.com/rainmuststay/tapeur/releases/tag/v0.9.3) | 2026-12-14 | Reusable X window, optional saved profile |
+| [v0.9.4](https://github.com/rainmuststay/tapeur/releases/tag/v0.9.4) | 2026-12-14 | Complete photo previews, reader reaction refresh |
 
 Source history starts at v0.9.4: earlier builds were kept as binaries and are published here in their original order. Build paths inside the uploaded binaries were rewritten from the developer's home directory; behaviour is unchanged.
 
-## Build
+<div align="center"><img src="docs/divider.svg" width="100%" alt=""/></div>
+
+<a name="build"></a>
+<div align="center"><img src="docs/title-build.svg" alt="Build"/></div>
 
 ```sh
 cargo run --release -j4
@@ -123,7 +140,10 @@ cargo clippy --offline --locked --all-targets -j3 -- -D warnings
 
 The live checks contact X and are ignored by default; run them only if you mean to.
 
-## Privacy
+<div align="center"><img src="docs/divider.svg" width="100%" alt=""/></div>
+
+<a name="privacy"></a>
+<div align="center"><img src="docs/title-privacy.svg" alt="Privacy"/></div>
 
 - Session cookies never enter this repository and are stored only in the desktop keyring or the optional WebKit profile.
 - Navigation is restricted to parsed HTTPS `x.com` URLs; new windows, downloads, permission requests and TLS bypasses are blocked.
@@ -131,9 +151,9 @@ The live checks contact X and are ignored by default; run them only if you mean 
 - Errors omit response bodies; IPC uses a private pipe, never arguments, the clipboard or logs.
 
 <details>
-<summary><strong>Full technical notes</strong> — sign-in mechanics, media bounds, verification log</summary>
+<summary><strong>Full technical notes</strong>: sign-in mechanics, media bounds, verification log</summary>
 
-### X in Tapeur (v0.9.4) — no API credits
+### X in Tapeur (v0.9.4): no API credits
 
 To stay signed in across launches, select **Home → Remember X on this device** before opening X. Click **Open X in Tapeur** and sign in directly on x.com. Tapeur automatically reopens X Home with this profile on later launches. This sign-in is separate from both the reader and your regular browser. **Post → Continue on X** takes your text to one reusable Tapeur X window without browser tabs or an address bar. Check the active account, attach media there, and confirm on X. **Restart action** reopens the original link if sign-in redirects you away. It can discard edits on X. Tapeur keeps the native draft until you close it and cannot verify publication.
 
@@ -193,7 +213,7 @@ Home, Following, Search, Messages, Bookmarks, Profile and Post/replies views. Th
 - Display names, posts and bios use the local Noto Color Emoji font for emoji, including 🏳️‍⚧️. Install that font if it is missing; otherwise unsupported symbols may fall back to monochrome or missing glyphs. Tweet text, bios, locations and websites render safe HTTP(S) links and @mentions in pink, with keyboard activation. Mentions open profiles; external URLs open the default browser only outside sample mode. The profile header's own @handle stays plain. Inline text is not drag-selectable.
 - Clicking a feed avatar/name opens that user's profile. In the top-right search field, press **Enter** to search posts, or type `@handle` and choose **Profile** to open that account. Authorized accounts show following-first user suggestions as you type. If a lookup fails, choose **Retry suggestions** to resume. Profiles show the entire banner without cropping, with the rounded-square PFP overlapping its lower edge; both modern `banner.image_url` and legacy banners are supported. The large profile PFP itself opens as media; feed PFPs still navigate. Large profile PFPs upgrade recognized thumbnail suffixes to `_400x400`, and the viewer requests the original. All avatars retain **10px rounded-square** corners.
 - Clicking a post's text or background opens its full post and available replies. The speech bubble opens the reply composer. Avatars, media and video controls keep their own actions. **Mouse Back/Forward**, **Alt+Left/Right** and visible navigation buttons restore cached page data and scroll position without refetching. Back closes an open media preview first. History holds eight pages per direction, discards Forward pages on new navigation, and clears on sign-out/account replacement.
-- **Parent posts and replies share one box, with replies listed directly below—not nested quote cards.** Included parents are shared in memory; unavailable parent content is a link to the original post, never invented text. Reposts have a filled card like other posts. Quoted originals use a darker inset card. Each dated post shows its age beside the date (e.g. **Dec 13 2026 · 8 minutes ago**). Visible ages update locally, without a feed refresh or X request. Repost credit and reply-to links are included; attachment URLs are removed from the post text only when the corresponding media is rendered. Ordinary links are preserved.
+- **Parent posts and replies share one box, with replies listed directly below:not nested quote cards.** Included parents are shared in memory; unavailable parent content is a link to the original post, never invented text. Reposts have a filled card like other posts. Quoted originals use a darker inset card. Each dated post shows its age beside the date (e.g. **Dec 13 2026 · 8 minutes ago**). Visible ages update locally, without a feed refresh or X request. Repost credit and reply-to links are included; attachment URLs are removed from the post text only when the corresponding media is rendered. Ordinary links are preserved.
 - Replies use X's server-selected ordering and one top-level cursor. Protected/deleted/hidden replies and per-branch “Show more” are not guaranteed; this does not claim every comment is accessible.
 
 Photos appear in an aspect-aware two-column grid (up to four attachments), centered and never cropped. Opening a photo animates it into a **padded, dimmed-background viewer** and requests the original CDN variant separately from the timeline thumbnail. The thumbnail stays visible until the sharper version arrives. **Click the picture again, outside it, press Escape, or mouse Back to shrink it back**; there is no Close button. **Gallery arrows and Left/Right keys** animate a horizontal carousel through the post's attachments, with spaced neighboring items visible, including mixed photo/video/GIF galleries. Navigation stops at the first and last attachment; nothing repeats. Playback stops when switching or closing. Profile banners/PFPs use the same viewer. Focus remains inside and returns to the opener on close.
@@ -252,8 +272,15 @@ See [implementation evidence](docs/research.md) for web contracts and signing li
 
 </details>
 
-## License
+<div align="center"><img src="docs/divider.svg" width="100%" alt=""/></div>
+
+<a name="license"></a>
+<div align="center"><img src="docs/title-license.svg" alt="License"/></div>
 
 No license has been chosen yet, so default copyright applies. Ask before reusing.
 
 <sub>Not affiliated with X Corp. X and Twitter are trademarks of their respective owners.</sub>
+
+<div align="center"><img src="docs/divider.svg" width="100%" alt=""/></div>
+
+<div align="center"><img src="docs/footer.svg" width="100%" alt="Read your feed without losing your place."/></div>

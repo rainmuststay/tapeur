@@ -1,4 +1,5 @@
-//! Read-only X backend: public contract discovery, fresh Rust signing, and HAR fallback.
+//! Legacy X web backend: public contract discovery, fresh Rust signing, HAR fallback.
+use crate::social::{Draft, PostKind, Reaction};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -39,6 +40,7 @@ pub(crate) struct Captured {
 
 #[derive(Clone, Debug, Default)]
 pub struct Post {
+    pub follows_author: Option<bool>,
     pub liked: bool,
     pub viewer_like: Option<bool>,
     pub viewer_repost: Option<bool>,
@@ -379,6 +381,238 @@ impl Client {
         self.feed_with_reader(kind, query, cursor, Self::read)
     }
 
+    pub fn publish(&mut self, draft: &Draft) -> Result<String, String> {
+        // Validate the draft before uploading so a bad target never starts a media write.
+        draft_variables(draft, &[])?;
+        let media_ids = if draft.files.is_empty() {
+            Vec::new()
+        } else {
+            self.upload_media(&draft.files)?
+        };
+        let response = self.mutate("CreateTweet", draft_variables(draft, &media_ids)?)?;
+        created_id(&response)
+    }
+
+    pub fn react(&mut self, id: &str, kind: Reaction, on: bool) -> Result<(), String> {
+        crate::social::check_id(id)?;
+        let (op, variables) = match (kind, on) {
+            (Reaction::Like, true) => ("FavoriteTweet", json!({"tweet_id": id})),
+            (Reaction::Like, false) => ("UnfavoriteTweet", json!({"tweet_id": id})),
+            (Reaction::Repost, true) => (
+                "CreateRetweet",
+                json!({"tweet_id": id, "dark_request": false}),
+            ),
+            (Reaction::Repost, false) => (
+                "DeleteRetweet",
+                json!({"source_tweet_id": id, "dark_request": false}),
+            ),
+        };
+        let response = self.mutate(op, variables)?;
+        if reaction_confirmed(&response, kind, on) {
+            Ok(())
+        } else {
+            Err("X did not confirm the action. Check the post before retrying.".into())
+        }
+    }
+
+    fn mutate(&self, op: &str, variables: Value) -> Result<Value, String> {
+        let mut request = self.capture(op)?;
+        if request.method != "POST" {
+            return Err(format!(
+                "No legacy {op} write contract was discovered. Reconnect to refresh X's web contracts."
+            ));
+        }
+        request.params.insert("variables".into(), variables);
+        self.read(&request)
+    }
+
+    fn upload_media(&self, files: &[crate::social::Attachment]) -> Result<Vec<String>, String> {
+        let headers = self.upload_headers()?;
+        crate::upload::upload_reader(files, |call| self.reader_upload(&headers, call))
+    }
+
+    fn upload_headers(&self) -> Result<BTreeMap<String, String>, String> {
+        let source = self
+            .session
+            .requests
+            .get("CreateTweet")
+            .map(|request| &request.headers)
+            .unwrap_or(&self.session.headers);
+        let mut headers = BTreeMap::new();
+        for name in [
+            "authorization",
+            "cookie",
+            "x-csrf-token",
+            "x-twitter-auth-type",
+            "x-twitter-active-user",
+            "x-twitter-client-language",
+            "user-agent",
+        ] {
+            if let Some(value) = source.get(name) {
+                headers.insert(name.to_owned(), value.clone());
+            }
+        }
+        if ["authorization", "cookie", "x-csrf-token"]
+            .iter()
+            .any(|name| !headers.contains_key(*name))
+        {
+            return Err("Sign in to X to upload media.".into());
+        }
+        Ok(headers)
+    }
+
+    fn reader_upload(
+        &self,
+        headers: &BTreeMap<String, String>,
+        call: crate::upload::ReaderCall<'_>,
+    ) -> Result<Value, String> {
+        use crate::upload::ReaderCall;
+        const PATH: &str = "/i/media/upload.json";
+        let (method, params, chunk) = match call {
+            ReaderCall::Init {
+                mime,
+                category,
+                size,
+            } => (
+                "POST",
+                vec![
+                    ("command", "INIT".to_owned()),
+                    ("media_type", mime.to_owned()),
+                    ("media_category", category.to_owned()),
+                    ("total_bytes", size.to_string()),
+                ],
+                None,
+            ),
+            ReaderCall::Append { id, index, chunk } => (
+                "POST",
+                vec![
+                    ("command", "APPEND".to_owned()),
+                    ("media_id", id.to_owned()),
+                    ("segment_index", index.to_string()),
+                ],
+                Some(chunk),
+            ),
+            ReaderCall::Finalize { id } => (
+                "POST",
+                vec![
+                    ("command", "FINALIZE".to_owned()),
+                    ("media_id", id.to_owned()),
+                ],
+                None,
+            ),
+            ReaderCall::Status { id } => (
+                "GET",
+                vec![
+                    ("command", "STATUS".to_owned()),
+                    ("media_id", id.to_owned()),
+                ],
+                None,
+            ),
+        };
+        let query = params
+            .iter()
+            .map(|(key, value)| format!("{key}={}", encode(value)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let url = format!("https://upload.x.com{PATH}?{query}");
+        let transaction = self.signer.sign(method, PATH)?;
+        let result = if method == "GET" {
+            upload_builder(self.agent.get(&url), headers, &transaction).call()
+        } else if let Some(chunk) = chunk {
+            const BOUNDARY: &str = "----TapeurMediaBoundary7MA4YWxkTrZu0gW";
+            let body = multipart_body(BOUNDARY, chunk);
+            upload_builder(self.agent.post(&url), headers, &transaction)
+                .header(
+                    "Content-Type",
+                    format!("multipart/form-data; boundary={BOUNDARY}"),
+                )
+                .send(body.as_slice())
+        } else {
+            upload_builder(self.agent.post(&url), headers, &transaction).send_empty()
+        };
+        let mut response = result.map_err(
+            |_| "Media upload to X failed (network/TLS/timeout). No automatic retry was made.",
+        )?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(match status {
+                301..=399 => "X redirected the media upload; redirects are blocked to protect credentials. Sign in to X again, then retry.".into(),
+                400 | 422 => "X rejected the media upload. Check the file and try again.".into(),
+                401 | 403 => "X rejected the session for media upload. Sign in to X again, then retry.".into(),
+                413 => "This media file is too large for X.".into(),
+                429 => "X rate limit reached while uploading media. Wait before trying again; no automatic retry was made.".into(),
+                _ => format!("X returned HTTP {status} while uploading media. The private upload API may have changed; sign in to X again or import a recent HAR."),
+            });
+        }
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(8 << 20)
+            .read_to_vec()
+            .map_err(|_| "X media upload response unreadable or exceeds 8 MiB.")?;
+        if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            return Ok(json!({}));
+        }
+        serde_json::from_slice(&bytes).map_err(
+            |_| "X returned a non-JSON media upload response. Sign in to X again or import a recent HAR.".into(),
+        )
+    }
+
+    pub fn signed_in_profile(&mut self) -> Result<Profile, String> {
+        self.resolve_profile(true, "", &mut Self::read)?;
+        self.profile
+            .clone()
+            .ok_or_else(|| "Account unavailable.".into())
+    }
+    fn resolve_profile(
+        &mut self,
+        own: bool,
+        query: &str,
+        read: &mut impl FnMut(&Self, &Captured) -> Result<Value, String>,
+    ) -> Result<(), String> {
+        if own && self.own_handle.is_none() {
+            let identity = Captured {
+                method: "GET".into(),
+                path: IDENTITY_PATH.into(),
+                params: BTreeMap::new(),
+                // Discovered contracts contain the bearer header as well as session cookies.
+                headers: self.capture("UserByScreenName")?.headers,
+            };
+            let settings = read(self, &identity)
+                .map_err(|error| format!("Signed-in account lookup failed: {error}"))?;
+            self.own_handle = Some(parse_own_handle(&settings)?.into());
+        }
+        let handle = if own {
+            self.own_handle
+                .as_deref()
+                .ok_or("Signed-in account unavailable.")?
+        } else {
+            query.trim().trim_start_matches('@')
+        };
+        if !valid_handle(handle) {
+            return Err("Enter a valid X handle.".into());
+        }
+        // shortcut: cache the current profile until another handle/reconnect; no tab lookup churn.
+        if self
+            .profile
+            .as_ref()
+            .is_none_or(|p| !p.handle.eq_ignore_ascii_case(handle))
+        {
+            let mut lookup = self.capture("UserByScreenName")?;
+            lookup
+                .params
+                .get_mut("variables")
+                .and_then(Value::as_object_mut)
+                .ok_or("Missing profile lookup variables.")?
+                .insert("screen_name".into(), json!(handle));
+            let user = read(self, &lookup)?;
+            let profile = parse_profile(&user["data"]["user"]["result"])
+                .filter(|profile| profile.handle.eq_ignore_ascii_case(handle))
+                .ok_or("Profile unavailable or response does not match the requested account.")?;
+            self.profile = Some(profile);
+        }
+        Ok(())
+    }
     fn feed_with_reader(
         &mut self,
         kind: &str,
@@ -432,49 +666,7 @@ impl Client {
             vars.insert("rawQuery".into(), json!(query));
         }
         if profile_tab.is_some() {
-            if own && self.own_handle.is_none() {
-                let identity = Captured {
-                    method: "GET".into(),
-                    path: IDENTITY_PATH.into(),
-                    params: BTreeMap::new(),
-                    // Discovered contracts contain the bearer header as well as session cookies.
-                    headers: self.capture("UserByScreenName")?.headers,
-                };
-                let settings = read(self, &identity)
-                    .map_err(|error| format!("Signed-in account lookup failed: {error}"))?;
-                self.own_handle = Some(parse_own_handle(&settings)?.into());
-            }
-            let handle = if own {
-                self.own_handle
-                    .as_deref()
-                    .ok_or("Signed-in account unavailable.")?
-            } else {
-                query.trim().trim_start_matches('@')
-            };
-            if !valid_handle(handle) {
-                return Err("Enter a valid X handle.".into());
-            }
-            // shortcut: cache the current profile until another handle/reconnect; no tab lookup churn.
-            if self
-                .profile
-                .as_ref()
-                .is_none_or(|p| !p.handle.eq_ignore_ascii_case(handle))
-            {
-                let mut lookup = self.capture("UserByScreenName")?;
-                lookup
-                    .params
-                    .get_mut("variables")
-                    .and_then(Value::as_object_mut)
-                    .ok_or("Missing profile lookup variables.")?
-                    .insert("screen_name".into(), json!(handle));
-                let user = read(self, &lookup)?;
-                let profile = parse_profile(&user["data"]["user"]["result"])
-                    .filter(|profile| profile.handle.eq_ignore_ascii_case(handle))
-                    .ok_or(
-                        "Profile unavailable or response does not match the requested account.",
-                    )?;
-                self.profile = Some(profile);
-            }
+            self.resolve_profile(own, query, &mut read)?;
             vars.insert("userId".into(), json!(self.profile.as_ref().unwrap().id));
         }
         let response = read(self, &request)?;
@@ -574,6 +766,90 @@ impl Client {
         )?;
         check_api_errors(&value)?;
         Ok(value)
+    }
+}
+
+fn draft_variables(draft: &Draft, media_ids: &[String]) -> Result<Value, String> {
+    if draft.text.trim().is_empty() && draft.files.is_empty() && media_ids.is_empty() {
+        return Err("Add text or media first.".into());
+    }
+    for id in media_ids {
+        crate::social::check_id(id)?;
+    }
+    let media_entities: Vec<Value> = media_ids
+        .iter()
+        .map(|id| json!({"media_id": id, "tagged_users": []}))
+        .collect();
+    let mut variables = json!({
+        "tweet_text": draft.text,
+        "media": {"media_entities": media_entities, "possibly_sensitive": false},
+        "semantic_annotation_ids": [],
+        "disallowed_reply_options": null
+    });
+    match &draft.kind {
+        PostKind::New => {}
+        PostKind::Reply(id) => {
+            crate::social::check_id(id)?;
+            variables["reply"] = json!({"in_reply_to_tweet_id": id, "exclude_reply_user_ids": []});
+        }
+        PostKind::Quote(id) => {
+            crate::social::check_id(id)?;
+            variables["attachment_url"] = json!(format!("https://x.com/i/status/{id}"));
+        }
+    }
+    Ok(variables)
+}
+
+fn upload_builder<T>(
+    mut builder: ureq::RequestBuilder<T>,
+    headers: &BTreeMap<String, String>,
+    transaction: &str,
+) -> ureq::RequestBuilder<T> {
+    builder = builder
+        .header("Accept", "application/json")
+        .header("Referer", "https://x.com/")
+        .header("x-client-transaction-id", transaction);
+    for (name, value) in headers {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    builder
+}
+
+fn multipart_body(boundary: &str, chunk: &[u8]) -> Vec<u8> {
+    let head = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"media\"; filename=\"blob\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+    );
+    let tail = format!("\r\n--{boundary}--\r\n");
+    let mut body = Vec::with_capacity(head.len() + chunk.len() + tail.len());
+    body.extend_from_slice(head.as_bytes());
+    body.extend_from_slice(chunk);
+    body.extend_from_slice(tail.as_bytes());
+    body
+}
+
+fn created_id(response: &Value) -> Result<String, String> {
+    let result = &response["data"]["create_tweet"]["tweet_results"]["result"];
+    result["rest_id"]
+        .as_str()
+        .or_else(|| result["legacy"]["id_str"].as_str())
+        .filter(|id| decimal(id))
+        .map(str::to_owned)
+        .ok_or_else(|| "X did not confirm the post. Check your profile before retrying.".into())
+}
+
+fn reaction_confirmed(response: &Value, kind: Reaction, on: bool) -> bool {
+    let data = &response["data"];
+    match (kind, on) {
+        (Reaction::Like, true) => data["favorite_tweet"].as_str() == Some("Done"),
+        (Reaction::Like, false) => data["unfavorite_tweet"].as_str() == Some("Done"),
+        (Reaction::Repost, true) => {
+            let result = &data["create_retweet"]["retweet_results"]["result"];
+            result["rest_id"].as_str().is_some_and(decimal)
+                || result["legacy"]["id_str"].as_str().is_some_and(decimal)
+        }
+        (Reaction::Repost, false) => {
+            data["unretweet"]["source_tweet_results"]["result"].is_object()
+        }
     }
 }
 
@@ -973,8 +1249,18 @@ fn parse_post_context(v: &Value, with_quote: bool, with_repost: bool) -> Option<
         .collect();
     Some(Post {
         id: id.into(),
-        text: without_attachment_links(text, &links),
+        text: crate::text_links::expand_urls(
+            &without_attachment_links(text, &links),
+            [
+                &legacy["entities"]["urls"],
+                &v["note_tweet"]["note_tweet_results"]["result"]["entity_set"]["urls"],
+            ],
+        ),
         name: field("name"),
+        follows_author: user
+            .pointer("/relationship_perspectives/following")
+            .or_else(|| user.pointer("/legacy/following"))
+            .and_then(Value::as_bool),
         handle: user_handle(user)?.into(),
         created: legacy["created_at"].as_str().unwrap_or("").into(),
         created_unix: legacy["created_at"].as_str().and_then(post_unix),
@@ -1156,8 +1442,7 @@ fn parse_media(v: &Value) -> Option<Media> {
         "animated_gif" => MediaKind::Gif,
         _ => return None,
     };
-    // shortcut: prefer a <=2.2 Mbps MP4, otherwise the smallest; add adaptive streaming only if needed.
-    let variants: Vec<_> = v
+    let playback = v
         .pointer("/video_info/variants")
         .and_then(Value::as_array)
         .into_iter()
@@ -1165,12 +1450,7 @@ fn parse_media(v: &Value) -> Option<Media> {
         .filter(|v| v["content_type"] == "video/mp4")
         .filter_map(|v| Some((v["bitrate"].as_u64().unwrap_or(0), v["url"].as_str()?)))
         .filter(|(_, url)| crate::media::valid_url(url, true))
-        .collect();
-    let playback = variants
-        .iter()
-        .filter(|(rate, _)| *rate <= 2_200_000)
         .max_by_key(|v| v.0)
-        .or_else(|| variants.iter().min_by_key(|v| v.0))
         .map(|v| v.1.to_string());
     let dims = &v["original_info"];
     let ratio = &v["video_info"]["aspect_ratio"];
@@ -1428,6 +1708,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn playback_prefers_highest_valid_mp4() {
+        let variant =
+            |bitrate, url| json!({"content_type":"video/mp4","bitrate":bitrate,"url":url});
+        let media = json!({"type":"video","video_info":{"variants":[variant(1000000,"https://video.twimg.com/low.mp4"),variant(5000000,"https://video.twimg.com/high.mp4"),variant(6000000,"https://example.org/bad.mp4")]}});
+        assert_eq!(
+            parse_media(&media).unwrap().playback.as_deref(),
+            Some("https://video.twimg.com/high.mp4")
+        );
+    }
     #[test]
     fn media_links_only_hide_renderable_own_attachments_including_notes() {
         let mut post = tweet("1");
@@ -1944,5 +2234,113 @@ mod tests {
                 .posts
                 .is_empty()
         );
+    }
+    #[test]
+    fn upload_headers_keep_only_session_fields_and_require_auth() {
+        let client = offline_client();
+        let headers = client.upload_headers().unwrap();
+        assert_eq!(headers["authorization"], "Bearer fixture");
+        assert_eq!(headers["cookie"], "auth_token=fixture; ct0=csrf");
+        assert_eq!(headers["x-csrf-token"], "csrf");
+        assert_eq!(headers["x-twitter-auth-type"], "OAuth2Session");
+        assert_eq!(headers["x-twitter-active-user"], "yes");
+        assert!(!headers.contains_key("x-client-transaction-id"));
+        for name in ["authorization", "cookie", "x-csrf-token"] {
+            let mut missing = offline_client();
+            missing.session.headers.remove(name);
+            assert!(missing.upload_headers().is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn write_payloads_are_scoped_and_confirmation_is_strict() {
+        let draft = |text: &str, kind| Draft {
+            text: text.into(),
+            kind,
+            files: Vec::new(),
+        };
+        let vars = draft_variables(&draft("hello", PostKind::New), &[]).unwrap();
+        assert_eq!(vars["tweet_text"], "hello");
+        assert_eq!(vars["media"]["media_entities"], json!([]));
+        assert_eq!(vars["disallowed_reply_options"], Value::Null);
+        assert!(vars.get("reply").is_none());
+        let reply = draft_variables(&draft("hi", PostKind::Reply("42".into())), &[]).unwrap();
+        assert_eq!(reply["reply"]["in_reply_to_tweet_id"], "42");
+        let quote = draft_variables(&draft("hi", PostKind::Quote("42".into())), &[]).unwrap();
+        assert_eq!(quote["attachment_url"], "https://x.com/i/status/42");
+        assert!(draft_variables(&draft("  ", PostKind::New), &[]).is_err());
+        assert!(draft_variables(&draft("hi", PostKind::Reply("../bad".into())), &[]).is_err());
+        let media = vec!["10".to_string(), "11".to_string()];
+        let vars = draft_variables(&draft("hi", PostKind::New), &media).unwrap();
+        assert_eq!(
+            vars["media"]["media_entities"],
+            json!([
+                {"media_id":"10","tagged_users":[]},
+                {"media_id":"11","tagged_users":[]}
+            ])
+        );
+        let reply = draft_variables(&draft("hi", PostKind::Reply("42".into())), &media).unwrap();
+        assert_eq!(reply["reply"]["in_reply_to_tweet_id"], "42");
+        let quote = draft_variables(&draft("hi", PostKind::Quote("42".into())), &media).unwrap();
+        assert_eq!(quote["attachment_url"], "https://x.com/i/status/42");
+        assert!(draft_variables(&draft("hi", PostKind::New), &["bad".into()]).is_err());
+        let mut media_only = draft("  ", PostKind::New);
+        media_only
+            .files
+            .push(crate::social::Attachment::Path("photo.png".into()));
+        assert!(draft_variables(&media_only, &[]).is_ok());
+        assert!(draft_variables(&media_only, &media).is_ok());
+
+        let body = multipart_body("BOUND", b"abc");
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.starts_with(
+            "--BOUND\r\nContent-Disposition: form-data; name=\"media\"; filename=\"blob\"\r\nContent-Type: application/octet-stream\r\n\r\nabc"
+        ));
+        assert!(text.ends_with("\r\n--BOUND--\r\n"));
+
+        for response in [
+            json!({"data":{"create_tweet":{"tweet_results":{"result":{"rest_id":"42"}}}}}),
+            json!({"data":{"create_tweet":{"tweet_results":{"result":{"legacy":{"id_str":"42"}}}}}}),
+        ] {
+            assert_eq!(created_id(&response).unwrap(), "42");
+        }
+        assert!(created_id(&json!({"data":{}})).is_err());
+        assert!(
+            created_id(
+                &json!({"data":{"create_tweet":{"tweet_results":{"result":{"rest_id":"bad"}}}}})
+            )
+            .is_err()
+        );
+
+        assert!(reaction_confirmed(
+            &json!({"data":{"favorite_tweet":"Done"}}),
+            Reaction::Like,
+            true
+        ));
+        assert!(reaction_confirmed(
+            &json!({"data":{"unfavorite_tweet":"Done"}}),
+            Reaction::Like,
+            false
+        ));
+        assert!(!reaction_confirmed(
+            &json!({"data":{"favorite_tweet":"Not done"}}),
+            Reaction::Like,
+            true
+        ));
+        assert!(reaction_confirmed(
+            &json!({"data":{"create_retweet":{"retweet_results":{"result":{"rest_id":"9"}}}}}),
+            Reaction::Repost,
+            true
+        ));
+        assert!(reaction_confirmed(
+            &json!({"data":{"unretweet":{"source_tweet_results":{"result":{"rest_id":"9"}}}}}),
+            Reaction::Repost,
+            false
+        ));
+        assert!(!reaction_confirmed(
+            &json!({"data":{"create_retweet":{"retweet_results":{"result":{}}}}}),
+            Reaction::Repost,
+            true
+        ));
     }
 }

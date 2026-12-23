@@ -5,6 +5,17 @@ pub const RAISED: Color32 = Color32::from_rgb(0x3c, 0x38, 0x36);
 pub const DIM: Color32 = Color32::from_rgb(0xd4, 0xbe, 0x98);
 pub const TEXT: Color32 = Color32::from_rgb(0xf1, 0xe9, 0xda);
 pub const ACCENT: Color32 = Color32::from_rgb(0xd3, 0x86, 0x9b);
+pub fn logo(ctx: &egui::Context) -> egui::TextureHandle {
+    let pixels = image::load_from_memory(include_bytes!("tapeur.png"))
+        .expect("embedded Tapeur logo")
+        .into_rgba8();
+    let size = [pixels.width() as usize, pixels.height() as usize];
+    ctx.load_texture(
+        "Tapeur",
+        egui::ColorImage::from_rgba_unmultiplied(size, &pixels),
+        Default::default(),
+    )
+}
 pub fn install(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     for path in [
@@ -53,9 +64,9 @@ pub fn install(ctx: &egui::Context) {
             w.bg_fill = RAISED;
             w.weak_bg_fill = RAISED;
             w.fg_stroke.color = TEXT;
-            w.corner_radius = 8.into();
+            w.corner_radius = 10.into();
         }
-        s.visuals.widgets.hovered.bg_stroke.color = ACCENT;
+        s.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1., ACCENT);
         s.visuals.widgets.active.bg_stroke.color = ACCENT;
     });
 }

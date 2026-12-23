@@ -123,6 +123,56 @@ fn url_target(text: &str) -> Option<String> {
     Some(target)
 }
 
+pub(crate) fn expand_urls(text: &str, entities: [&serde_json::Value; 2]) -> String {
+    if !text.contains("t.co/") {
+        return text.into();
+    }
+    let mut targets = std::collections::HashMap::new();
+    for entity in entities
+        .into_iter()
+        .filter_map(|v| v.as_array())
+        .flatten()
+        .take(128)
+    {
+        let Some(short) = entity["url"].as_str() else {
+            continue;
+        };
+        if !short.starts_with("https://t.co/") && !short.starts_with("http://t.co/") {
+            continue;
+        }
+        if let Some(url) = [&entity["unwound_url"], &entity["expanded_url"]]
+            .into_iter()
+            .filter_map(|v| v.as_str())
+            .find(|u| {
+                u.len() <= 4096
+                    && (u.starts_with("https://") || u.starts_with("http://"))
+                    && url_target(u).is_some()
+            })
+        {
+            targets.insert(short, url);
+        }
+    }
+    let mut out = String::new();
+    let mut start = 0;
+    for link in links(text) {
+        if let Some(target) = targets.get(&text[link.range.clone()]) {
+            if out.len() + target.len() > 65536 {
+                break;
+            }
+            out.push_str(&text[start..link.range.start]);
+            out.push_str(target);
+            start = link.range.end;
+        }
+    }
+    out.push_str(&text[start..]);
+    out
+}
+
+pub fn mentions(text: &str, handle: &str) -> bool {
+    links(text)
+        .into_iter()
+        .any(|l| matches!(l.action,Action::Profile(h) if h.eq_ignore_ascii_case(handle)))
+}
 fn links(text: &str) -> Vec<Link> {
     let mut result = Vec::new();
     let mut offset = 0;
@@ -621,6 +671,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn short_urls_expand_only_for_exact_safe_entities() {
+        let data = serde_json::json!([{"url":"https://t.co/a","expanded_url":"https://example.org/path?q=1"},{"url":"https://t.co/b","expanded_url":"javascript:bad"}]);
+        let text = expand_urls(
+            "(https://t.co/a). https://t.co/ab https://t.co/b",
+            [&data, &serde_json::Value::Null],
+        );
+        assert_eq!(
+            text,
+            "(https://example.org/path?q=1). https://t.co/ab https://t.co/b"
+        );
+        assert_eq!(
+            links(&text)[0].action,
+            Action::Url("https://example.org/path?q=1".into())
+        );
+    }
     #[test]
     fn parsing_preserves_ranges_and_rejects_unsafe_or_partial_links() {
         let text = "Hé 🙂 @alice,\n(linktr.ee/été). https://example.com/a(b))! www.example.com; @a_1234567890123";

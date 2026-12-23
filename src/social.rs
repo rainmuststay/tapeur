@@ -5,7 +5,9 @@ use std::time::Duration;
 #[derive(Clone)]
 pub enum Attachment {
     Path(std::path::PathBuf),
+    #[cfg(test)]
     BuiltIn(&'static str, &'static [u8]),
+    Pasted(&'static str, std::sync::Arc<[u8]>),
 }
 #[derive(Clone, Debug)]
 pub enum PostKind {

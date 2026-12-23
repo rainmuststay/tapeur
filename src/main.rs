@@ -1,8 +1,10 @@
 mod action_bar;
+mod alerts;
 mod api;
 use accounts::{Change, Work, Workspace};
 mod accounts;
 mod audio;
+mod chat;
 mod composer;
 mod messages;
 mod oauth;
@@ -36,6 +38,7 @@ enum View {
     Profile,
     UserProfile,
     Post,
+    Notifications,
     Messages,
     Account,
 }
@@ -48,6 +51,7 @@ impl View {
             Self::Bookmarks => "Bookmarks",
             Self::Profile | Self::UserProfile => "Profile",
             Self::Post => "Post",
+            Self::Notifications => "Notifications",
             Self::Messages => "Messages",
             Self::Account => "Account",
         }
@@ -55,7 +59,7 @@ impl View {
     fn kind(self) -> &'static str {
         match self {
             Self::Following => "following",
-            Self::Search => "search",
+            Self::Search | Self::Notifications => "search",
             Self::Bookmarks => "bookmarks",
             Self::Profile => "me",
             Self::UserProfile => "profile",
@@ -93,12 +97,14 @@ impl ProfileTab {
 }
 enum Command {
     CheckReaction(String),
+    CheckAlerts(String, bool),
     Browser(String),
     XWindow(String, bool),
     SetWebProfile(Option<bool>),
     Suggest(String, suggestions::Request),
     Accounts(Change),
     Authorized(String, Work),
+    Reader(Work),
     Connect(String),
     Login,
     Restore,
@@ -112,6 +118,7 @@ enum Command {
     },
 }
 struct PageState {
+    activity: bool,
     view: View,
     profile_tab: ProfileTab,
     auto_paused: bool,
@@ -126,13 +133,16 @@ struct PageState {
 }
 enum Event {
     ReactionChecked(Result<Box<api::Post>, String>),
+    Alerts(String, bool, Result<api::Page, String>),
     Browser(bool),
     XWindow(bool),
     WebProfile(Option<bool>, bool),
     Suggested(String, Result<suggestions::Update, String>),
     Accounts(bool, Result<accounts::Roster, String>),
     Authorized(String, Box<accounts::Done>),
+    Reader(Box<accounts::Done>),
     Connected(Result<String, String>),
+    Identity(Box<api::Profile>),
     LoginFinished,
     RetryAvailable(bool),
     Saved(Result<(), String>),
@@ -143,6 +153,7 @@ enum Event {
     Feed(bool, Result<api::Page, String>),
 }
 struct Tapeur {
+    logo: egui::TextureHandle,
     tx: Sender<Command>,
     rx: Receiver<Event>,
     workspace: Workspace,
@@ -182,6 +193,7 @@ impl Tapeur {
         let mut media = media::MediaUi::new(ctx.clone(), sample);
         media.set_audio(initial_audio.0, initial_audio.1);
         theme::install(&ctx);
+        let logo = theme::logo(&ctx);
         let (tx, commands) = mpsc::channel();
         let (events, rx) = mpsc::channel();
         let login_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -226,6 +238,9 @@ impl Tapeur {
                     Command::Authorized(id, work) => {
                         let done = accounts::run(&mut accounts, &id, work);
                         Event::Authorized(id, Box::new(done))
+                    }
+                    Command::Reader(work) => {
+                        Event::Reader(Box::new(accounts::reader(client.as_mut(), work)))
                     }
                     Command::Suggest(id, request) => {
                         let result = accounts
@@ -298,10 +313,23 @@ impl Tapeur {
                         client = None;
                         Event::Disconnected(session_store::clear())
                     }
+                    Command::CheckAlerts(handle, activity) => {
+                        let result = client
+                            .as_mut()
+                            .ok_or_else(|| "Disconnected".to_owned())
+                            .and_then(|c| {
+                                if activity {
+                                    c.feed("me_posts", "", None)
+                                } else {
+                                    c.feed("search", &format!("@{handle} OR to:{handle}"), None)
+                                }
+                            });
+                        Event::Alerts(handle, activity, result)
+                    }
                     Command::CheckReaction(id) => Event::ReactionChecked(
                         client
                             .as_mut()
-                            .ok_or_else(|| "Reader disconnected.".to_owned())
+                            .ok_or_else(|| "Account disconnected.".to_owned())
                             .and_then(|c| c.feed("thread", &id, None))
                             .and_then(|page| {
                                 page.posts
@@ -327,13 +355,22 @@ impl Tapeur {
                     let _ =
                         events.send(Event::RetryAvailable(client.is_none() && pending.is_some()));
                 }
+                let connected = matches!(event, Event::Connected(Ok(_)));
                 if events.send(event).is_err() {
                     break;
                 }
                 ctx.request_repaint();
+                if connected
+                    && let Some(c) = client.as_mut()
+                    && let Ok(profile) = c.signed_in_profile()
+                {
+                    let _ = events.send(Event::Identity(Box::new(profile)));
+                    ctx.request_repaint();
+                }
             }
         });
         let mut app = Self {
+            logo,
             tx,
             rx,
             remember_web: !sample && x_window::remembered(),
@@ -376,17 +413,38 @@ impl Tapeur {
             save_warning: None,
             storage_message: String::new(),
         };
-        app.restore_web_on_launch();
+        app.restore_saved_sign_in();
         app
     }
-    fn restore_web_on_launch(&mut self) {
-        // Resume only the opted-in web profile. Never auto-activate a billable account.
-        if self.remember_web && !self.sample {
-            self.browser_action(web::Destination::Home);
+    fn restore_saved_sign_in(&mut self) {
+        if self.sample {
+            return;
         }
+        self.busy = true;
+        self.message = "Restoring saved sign-in…".into();
+        let _ = self.tx.send(Command::Restore);
     }
     fn load(&mut self, more: bool) {
         if !self.sample && (!self.connected || self.busy) {
+            return;
+        }
+        if matches!(self.view, View::Notifications | View::Messages)
+            && self.connected
+            && !self.sample
+            && self.workspace.active.is_none()
+            && self.workspace.reader.is_none()
+            && !(self.view == View::Messages && self.workspace.external)
+        {
+            self.busy = true;
+            self.message.clear();
+            let _ = self.tx.send(Command::Feed {
+                kind: "me".into(),
+                query: String::new(),
+                cursor: None,
+            });
+            return;
+        }
+        if self.view == View::Notifications && (self.sample || self.workspace.active.is_some()) {
             return;
         }
         if self.view == View::Messages {
@@ -418,7 +476,9 @@ impl Tapeur {
             }
             return;
         }
-        let kind = if matches!(self.view, View::Profile | View::UserProfile) {
+        let kind = if self.view == View::Notifications && self.workspace.activity {
+            "me_posts".into()
+        } else if matches!(self.view, View::Profile | View::UserProfile) {
             format!(
                 "{}_{}",
                 if self.view == View::Profile {
@@ -434,6 +494,11 @@ impl Tapeur {
         let query = match self.view {
             View::UserProfile => self.profile_handle.clone(),
             View::Post => self.post_id.clone(),
+            View::Notifications if !self.workspace.activity => format!(
+                "@{} OR to:{}",
+                self.workspace.reader.as_ref().unwrap().handle,
+                self.workspace.reader.as_ref().unwrap().handle
+            ),
             View::Search => self.query.clone(),
             _ => String::new(),
         };
@@ -452,7 +517,10 @@ impl Tapeur {
     fn maybe_load_more(&mut self, ctx: &egui::Context, remaining: f32, visible: bool) {
         if self.sample
             || !visible
-            || matches!(self.view, View::Account | View::Messages)
+            || matches!(
+                self.view,
+                View::Account | View::Messages | View::Notifications
+            )
             || self.workspace.composer.is_some()
             || self.scroll_to.is_some()
             || self.busy
@@ -480,10 +548,11 @@ impl Tapeur {
             return;
         }
         self.media.stop();
+        if !self.sample {
+            self.workspace.previous_tab = Some(self.profile_tab);
+        }
         self.profile_tab = tab;
-        self.scroll_to = Some(0.0);
-        self.posts.clear();
-        self.cursor = None;
+        self.scroll_to = Some(self.scroll);
         self.auto_paused = false;
         self.last_auto = None;
         self.page_started = Some(-1.0);
@@ -507,6 +576,7 @@ impl Tapeur {
     }
     fn take_page(&mut self) -> PageState {
         PageState {
+            activity: self.workspace.activity,
             view: self.view,
             profile_tab: self.profile_tab,
             auto_paused: self.auto_paused,
@@ -522,6 +592,7 @@ impl Tapeur {
     }
     fn restore_page(&mut self, page: PageState) {
         self.media.stop();
+        self.workspace.activity = page.activity;
         self.view = page.view;
         self.profile_tab = page.profile_tab;
         self.auto_paused = page.auto_paused;
@@ -653,6 +724,23 @@ impl Tapeur {
                 self.busy = false;
             }
             match event {
+                Event::Alerts(handle, activity, result) => {
+                    if self.connected
+                        && self.workspace.active.is_none()
+                        && self
+                            .workspace
+                            .reader
+                            .as_ref()
+                            .is_some_and(|p| p.handle == handle)
+                    {
+                        self.workspace.alerts.finish(
+                            &handle,
+                            activity,
+                            result,
+                            self.view == View::Notifications,
+                        );
+                    }
+                }
                 Event::ReactionChecked(result) => {
                     self.busy = false;
                     if self.sample || !self.connected || self.workspace.active.is_some() {
@@ -661,7 +749,7 @@ impl Tapeur {
                     match result {
                         Ok(post) => {
                             self.sync_reactions(&post);
-                            self.workspace.notice = "Updated from reader account".into();
+                            self.workspace.notice = "Updated from X".into();
                         }
                         Err(error) => {
                             self.auto_paused = true;
@@ -745,7 +833,18 @@ impl Tapeur {
                     self.busy = true;
                     self.message = "Preparing your X session…".into();
                 }
+                Event::Identity(p) => {
+                    if self.connected && self.workspace.active.is_none() {
+                        self.workspace.reader = Some(*p);
+                    }
+                }
                 Event::Connected(result) => {
+                    self.workspace.activity = false;
+                    self.workspace.alerts = Default::default();
+                    self.workspace.inline = None;
+                    self.workspace.inline_error = None;
+                    self.workspace.chat = chat::Chat::default();
+                    self.workspace.suggestions = Default::default();
                     self.workspace.reader = None;
                     self.workspace.pending_reaction = None;
                     self.workspace.notice.clear();
@@ -799,6 +898,12 @@ impl Tapeur {
                         self.completed(*done);
                     }
                 }
+                Event::Reader(done) => {
+                    self.busy = false;
+                    if self.workspace.active.is_none() {
+                        self.completed(*done);
+                    }
+                }
                 Event::Accounts(restoring, result) => {
                     self.busy = false;
                     self.signing_in = false;
@@ -821,12 +926,45 @@ impl Tapeur {
         }
     }
     fn receive_page(&mut self, more: bool, result: Result<api::Page, String>) {
+        if let Some(previous) = self.workspace.previous_tab.take() {
+            if result.is_err() {
+                self.profile_tab = previous;
+            }
+            self.scroll_to = Some(self.scroll);
+        }
         if self.workspace.fetching {
             self.prepend(result);
             return;
         }
         match result {
             Ok(mut page) => {
+                if matches!(self.view, View::Notifications | View::Messages)
+                    && self.workspace.reader.is_none()
+                    && self.workspace.active.is_none()
+                    && !self.sample
+                {
+                    self.workspace.reader = page.profile.map(|p| *p);
+                    if self.workspace.reader.is_none() {
+                        self.message = "Account unavailable. Try again.".into();
+                    } else if self.view == View::Notifications {
+                        self.load(false);
+                    }
+                    return;
+                }
+                if self.view == View::Notifications
+                    && let Some(me) = &self.workspace.reader
+                {
+                    page.profile = None;
+                    if self.workspace.activity {
+                        page.posts.retain(|post| {
+                            post.handle.eq_ignore_ascii_case(&me.handle)
+                                && (post.likes > 0 || post.reposts > 0)
+                        });
+                    } else {
+                        page.posts
+                            .retain(|post| !post.handle.eq_ignore_ascii_case(&me.handle));
+                    }
+                }
                 self.sync_reader_page(&page);
                 self.workspace.decorate(&mut page.posts);
                 if self.view == View::Profile
@@ -884,10 +1022,10 @@ impl Tapeur {
             return;
         }
         ui.separator();
-        ui.heading("Legacy reader · Read only");
+        ui.heading("Your X account");
         ui.add_space(12.0);
-        ui.label("Sign in on X's own page in a private Tapeur window. Use your X username, password and verification code — no Zen, cookies or exports needed.");
-        ui.label("Your password stays on X's page. Tapeur remembers the session in your desktop keyring and restores it on launch. Sign out removes it.");
+        ui.label("Sign in on X's own page in a private Tapeur window. Use your X username, password and verification code, with no Zen, cookies or exports needed.");
+        ui.label("Your password stays on X's page. Tapeur remembers the session in your desktop keyring and restores it on launch. Likes, reposts, replies and quotes post directly from Tapeur. Sign out removes the session.");
         self.sign_in_button(ui);
         if !self.storage_message.is_empty() {
             ui.label(&self.storage_message);
@@ -946,7 +1084,7 @@ impl Tapeur {
             self.sign_out();
         }
         ui.add_space(24.0);
-        ui.label("Read-only: no posting, likes, DMs or notifications. Images, click-to-play videos and visible autoplay GIFs are embedded. Uses discovered or imported legacy GraphQL reads, not newer Relay operations.");
+        ui.label("Messages and notifications use a separate web sign-in. Images, click-to-play videos and visible autoplay GIFs are embedded. Uses discovered or imported legacy GraphQL reads, not newer Relay operations.");
     }
     fn sign_out(&mut self) {
         self.workspace = Workspace::default();
@@ -1000,6 +1138,23 @@ impl Tapeur {
             self.browser_home(ui);
             return;
         }
+        if matches!(self.view, View::Home | View::Following) {
+            let draft = self
+                .workspace
+                .inline
+                .get_or_insert_with(|| {
+                    composer::Composer::new(PostKind::New, None).with_sample_mode(self.sample)
+                })
+                .inline(ui, self.busy || self.workspace.composer.is_some());
+            if let Some(draft) = draft {
+                self.workspace.inline_error = None;
+                self.dispatch(Work::Publish(draft));
+            }
+            if let Some(error) = &self.workspace.inline_error {
+                ui.colored_label(theme::ACCENT, error);
+            }
+            ui.add_space(12.);
+        }
         if let Some(profile) = &self.profile
             && let Some(link) = self.media.profile(ui, profile)
         {
@@ -1029,6 +1184,12 @@ impl Tapeur {
             if selected != self.profile_tab {
                 self.change_profile_tab(selected);
             }
+            let fade = ui.ctx().animate_bool_with_time(
+                ui.scope_id().with("tab transition"),
+                self.workspace.previous_tab.is_some(),
+                ui.style().animation_time,
+            );
+            ui.set_opacity(1. - 0.5 * fade);
             ui.add_space(12.0);
         }
         let mut action = None;
@@ -1038,38 +1199,66 @@ impl Tapeur {
                 .corner_radius(12)
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    for (index, post) in self.posts.iter().enumerate() {
-                        if index > 0 {
-                            reply_connector(ui);
-                        } else if let Some(parent) = &post.reply_parent {
-                            action = post_row(ui, &mut self.media, parent, false, !self.busy);
-                            reply_connector(ui);
-                        } else if let Some(parent_id) = &post.reply_to_id {
-                            if ui
-                                .add_enabled(
-                                    !self.busy,
-                                    egui::Button::new("View original post").frame(false),
-                                )
-                                .clicked()
-                            {
-                                action = Some(PostAction::OpenId(parent_id.clone()));
-                            }
-                            reply_connector(ui);
-                        }
-                        if let Some(next) = post_row(
+                    if let Some((root, replies)) = self.posts.split_first() {
+                        action = conversation(
                             ui,
                             &mut self.media,
-                            post,
-                            post.id == self.post_id,
+                            root,
+                            root.id == self.post_id,
                             !self.busy,
-                        ) {
-                            action = Some(next);
+                        );
+                        if !replies.is_empty() {
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.add_space(20.);
+                                ui.label(RichText::new("Replies").strong().color(theme::DIM));
+                            });
+                        }
+                        let mut anchors = vec![egui::Pos2::ZERO; replies.len()];
+                        let limit = ((ui.available_width() - 320.) / 40.).clamp(1., 3.) as usize;
+                        for (idx, parent, depth) in reply_order(replies) {
+                            if parent.is_none() {
+                                ui.separator();
+                            }
+                            let margin = egui::Margin {
+                                left: (40 * depth.min(limit)) as i8,
+                                ..Default::default()
+                            };
+                            let (next, center) = egui::Frame::new()
+                                .inner_margin(margin)
+                                .show(ui, |ui| {
+                                    post_row(ui, &mut self.media, &replies[idx], false, !self.busy)
+                                })
+                                .inner;
+                            anchors[idx] = center;
+                            if let Some(i) = parent {
+                                let start = anchors[i] + egui::vec2(0., 30.);
+                                let x = center.x - 40.;
+                                let y = start.y.max(anchors[i].y + 32.);
+                                ui.painter().add(egui::Shape::line(
+                                    vec![
+                                        egui::pos2(x, y),
+                                        egui::pos2(x, center.y - 7.),
+                                        egui::pos2(x + 2., center.y - 2.),
+                                        egui::pos2(x + 7., center.y),
+                                        center - egui::vec2(28., 0.),
+                                    ],
+                                    egui::Stroke::new(2., theme::ACCENT),
+                                ));
+                            }
+                            if next.is_some() {
+                                action = next;
+                            }
                         }
                     }
                 });
         } else {
             for post in &self.posts {
-                if let Some(next) = post_card(ui, &mut self.media, post, false, !self.busy) {
+                if self.view == View::Notifications && self.workspace.activity {
+                    if action_bar::activity(ui, &mut self.media, post, !self.busy) {
+                        action = Some(PostAction::Open(Box::new(post.clone())));
+                    }
+                } else if let Some(next) = post_card(ui, &mut self.media, post, false, !self.busy) {
                     action = Some(next);
                 }
                 ui.add_space(12.0);
@@ -1082,7 +1271,7 @@ impl Tapeur {
                 PostAction::OpenId(id) => self.open_post_id(id),
                 PostAction::Link(link) => self.handle_link(ui.ctx(), link),
                 PostAction::React(id, kind, on)
-                    if !self.sample && self.workspace.active.is_none() =>
+                    if !self.sample && self.workspace.active.is_none() && !self.connected =>
                 {
                     match self.open_web(web::Destination::React(&id, kind, on)) {
                         Ok(()) => self.workspace.pending_reaction = Some((id, false)),
@@ -1126,6 +1315,57 @@ enum PostAction {
     Profile(String),
     Link(text_links::Action),
 }
+// Preserve sibling order, including when a parent arrives on a later page.
+fn reply_order(posts: &[api::Post]) -> Vec<(usize, Option<usize>, usize)> {
+    let ids: std::collections::HashMap<_, _> = posts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.id.as_str(), i))
+        .collect();
+    let mut children = vec![Vec::new(); posts.len()];
+    let mut roots = Vec::new();
+    for (i, p) in posts.iter().enumerate() {
+        if let Some(&parent) = p.reply_to_id.as_deref().and_then(|id| ids.get(id)) {
+            children[parent].push(i);
+        } else {
+            roots.push(i);
+        }
+    }
+    let mut seen = vec![false; posts.len()];
+    let mut order = Vec::new();
+    // The second pass also keeps malformed cyclic rows visible exactly once.
+    for root in roots.into_iter().chain(0..posts.len()) {
+        if seen[root] {
+            continue;
+        }
+        let mut stack = vec![(root, None, 0)];
+        while let Some((i, parent, depth)) = stack.pop() {
+            if seen[i] {
+                continue;
+            }
+            seen[i] = true;
+            order.push((i, parent, depth));
+            stack.extend(children[i].iter().rev().map(|&j| (j, Some(i), depth + 1)));
+        }
+    }
+    order
+}
+fn reply_body(post: &api::Post) -> &str {
+    let text = post.text.as_str();
+    if let Some(handle) = &post.reply_to
+        && let Some(mention) = text
+            .split_whitespace()
+            .next()
+            .and_then(|word| word.strip_prefix('@'))
+        && mention.eq_ignore_ascii_case(handle)
+    {
+        let rest = text.trim_start()[mention.len() + 1..].trim_start();
+        if !rest.is_empty() || !post.media.is_empty() || post.quote.is_some() {
+            return rest;
+        }
+    }
+    text
+}
 fn post_card(
     ui: &mut egui::Ui,
     media: &mut media::MediaUi,
@@ -1133,51 +1373,49 @@ fn post_card(
     focal: bool,
     enabled: bool,
 ) -> Option<PostAction> {
-    let mut action = None;
     egui::Frame::new()
         .fill(theme::SURFACE)
         .corner_radius(12)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            if let Some(parent) = &post.reply_parent {
-                action = post_row(ui, media, parent, false, enabled);
-                reply_connector(ui);
-            } else if let Some(parent_id) = &post.reply_to_id {
-                let label = post.reply_to.as_deref().map_or_else(
-                    || "View original post".to_owned(),
-                    |handle| format!("Reply to @{handle} · View original post"),
-                );
-                ui.horizontal(|ui| {
-                    ui.add_space(20.0);
-                    if ui
-                        .add_enabled(
-                            enabled,
-                            egui::Button::new(RichText::new(label).color(theme::ACCENT))
-                                .frame(false),
-                        )
-                        .clicked()
-                    {
-                        action = Some(PostAction::OpenId(parent_id.clone()));
-                    }
-                });
-                reply_connector(ui);
-            }
-            if let Some(next) = post_row(ui, media, post, focal, enabled) {
-                action = Some(next);
+        .show(ui, |ui| conversation(ui, media, post, focal, enabled))
+        .inner
+}
+fn conversation(
+    ui: &mut egui::Ui,
+    media: &mut media::MediaUi,
+    post: &api::Post,
+    focal: bool,
+    enabled: bool,
+) -> Option<PostAction> {
+    ui.set_min_width(ui.available_width());
+    let mut action = None;
+    let mut from = None;
+    if let Some(parent) = &post.reply_parent {
+        let (clicked, center) = post_row(ui, media, parent, false, enabled);
+        action = clicked;
+        from = Some(center + egui::vec2(0., 30.));
+    } else if let Some(id) = &post.reply_to_id {
+        ui.horizontal(|ui| {
+            ui.add_space(20.);
+            if ui
+                .add_enabled(
+                    enabled,
+                    egui::Button::new(RichText::new("View original post").color(theme::ACCENT))
+                        .frame(false),
+                )
+                .clicked()
+            {
+                action = Some(PostAction::OpenId(id.clone()));
             }
         });
-    action
-}
-fn reply_connector(ui: &mut egui::Ui) {
-    let (rect, _) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 16.0), egui::Sense::hover());
-    ui.painter().line_segment(
-        [
-            rect.left_top() + egui::vec2(44.0, 0.0),
-            rect.left_bottom() + egui::vec2(44.0, 0.0),
-        ],
-        egui::Stroke::new(2.0, theme::DIM),
-    );
+    }
+    let (clicked, center) = post_row(ui, media, post, focal, enabled);
+    if let Some(start) = from {
+        ui.painter().line_segment(
+            [start, center - egui::vec2(0., 30.)],
+            egui::Stroke::new(2., theme::ACCENT),
+        );
+    }
+    clicked.or(action)
 }
 fn post_row(
     ui: &mut egui::Ui,
@@ -1185,8 +1423,9 @@ fn post_row(
     post: &api::Post,
     focal: bool,
     enabled: bool,
-) -> Option<PostAction> {
+) -> (Option<PostAction>, egui::Pos2) {
     let mut action = None;
+    let mut avatar = egui::Pos2::ZERO;
     ui.push_id((&post.id, ui.next_auto_id()), |ui| {
         ui.style_mut().interaction.selectable_labels = false;
         let card = ui
@@ -1194,8 +1433,13 @@ fn post_row(
                 egui::Frame::new().inner_margin(20).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     if let Some(handle) = &post.reposted_by {
-                        let credit =
-                            text_links::show(ui, &format!("@{handle} reposted"), 14.0, enabled);
+                        let credit = ui
+                            .horizontal(|ui| {
+                                ui.add_space(48.);
+                                action_bar::repost_mark(ui);
+                                text_links::show(ui, &format!("@{handle} reposted"), 14.0, enabled)
+                            })
+                            .inner;
                         if let Some(link) = credit.action {
                             action = Some(PostAction::Link(link));
                         } else if enabled && !focal && credit.clicked {
@@ -1205,6 +1449,7 @@ fn post_row(
                     let body_width = (ui.available_width() - 60.0).max(120.0);
                     ui.horizontal_top(|ui| {
                         ui.add_enabled_ui(enabled, |ui| {
+                            avatar = ui.cursor().min + egui::vec2(24., 24.);
                             if media.avatar(ui, post.avatar.as_deref(), &post.name, 48.0) {
                                 action = Some(PostAction::Profile(post.handle.clone()));
                             }
@@ -1212,7 +1457,8 @@ fn post_row(
                         ui.vertical(|ui| {
                             ui.set_width(body_width);
                             ui.horizontal_wrapped(|ui| {
-                                let name = text_links::show(ui, &post.name, 16.0, enabled);
+                                ui.spacing_mut().button_padding = egui::vec2(3., 3.);
+                                let name = text_links::show(ui, &post.name, 17.0, enabled);
                                 if let Some(link) = name.action {
                                     action = Some(PostAction::Link(link));
                                 } else if name.clicked {
@@ -1246,7 +1492,7 @@ fn post_row(
                                     ));
                                 }
                                 let label = ui
-                                    .colored_label(theme::DIM, date)
+                                    .label(RichText::new(date).size(14.).color(theme::DIM))
                                     .on_hover_text(&post.created);
                                 if let Some(delay) = refresh
                                     && ui.is_rect_visible(label.rect)
@@ -1254,46 +1500,60 @@ fn post_row(
                                     ui.ctx().request_repaint_after(delay);
                                 }
                             });
-                            if let Some(handle) = &post.reply_to
-                                && ui
+                            if let Some(handle) = post
+                                .reply_to
+                                .as_deref()
+                                .or_else(|| post.reply_parent.as_ref().map(|p| p.handle.as_str()))
+                            {
+                                if ui
                                     .add_enabled(
                                         enabled,
                                         egui::Button::new(
-                                            RichText::new(format!("Replying to @{handle}"))
+                                            RichText::new(format!("↳  Replying to @{handle}"))
+                                                .size(14.)
                                                 .color(theme::ACCENT),
                                         )
                                         .frame(false),
                                     )
                                     .clicked()
-                            {
-                                action = Some(PostAction::Profile(handle.clone()));
+                                {
+                                    action = Some(PostAction::Profile(handle.to_owned()));
+                                }
+                            } else if post.reply_to_id.is_some() {
+                                ui.colored_label(theme::ACCENT, "↳  Reply");
                             }
-                            ui.add_space(8.0);
-                            let text = text_links::show(
-                                ui,
-                                &post.text,
-                                if focal { 20.0 } else { 16.0 },
-                                enabled,
-                            );
-                            if let Some(link) = text.action {
-                                action = Some(PostAction::Link(link));
-                            } else if enabled && !focal && text.clicked {
-                                action = Some(PostAction::Open(Box::new(post.clone())));
-                            }
-                            ui.add_space(12.0);
-                            media.attachments(ui, &post.id, &post.media);
-                            if let Some(quote) = &post.quote {
-                                ui.colored_label(theme::DIM, "Quoted post");
-                                egui::Frame::new().fill(theme::BG).corner_radius(8).show(
+                            let body = reply_body(post);
+                            if !body.is_empty() {
+                                ui.add_space(4.);
+                                let text = text_links::show(
                                     ui,
-                                    |ui| {
+                                    body,
+                                    if focal { 20.0 } else { 16.0 },
+                                    enabled,
+                                );
+                                if let Some(link) = text.action {
+                                    action = Some(PostAction::Link(link));
+                                } else if enabled && !focal && text.clicked {
+                                    action = Some(PostAction::Open(Box::new(post.clone())));
+                                }
+                            }
+                            if !post.media.is_empty() {
+                                ui.add_space(8.);
+                                media.attachments(ui, &post.id, &post.media);
+                            }
+                            if let Some(quote) = &post.quote {
+                                egui::Frame::new()
+                                    .fill(theme::BG)
+                                    .corner_radius(12)
+                                    .stroke(egui::Stroke::new(1., theme::RAISED))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width().min(518.));
                                         if let Some(next) =
-                                            post_row(ui, media, quote, false, enabled)
+                                            post_row(ui, media, quote, false, enabled).0
                                         {
                                             action = Some(next);
                                         }
-                                    },
-                                );
+                                    });
                             }
                             if focal {
                                 ui.colored_label(theme::DIM, &post.created);
@@ -1331,7 +1591,7 @@ fn post_row(
             );
         }
     });
-    action
+    (action, avatar)
 }
 // Return the label and seconds until the next change, not a polling interval.
 fn post_age(seconds: i64) -> (String, u64) {
@@ -1434,14 +1694,21 @@ impl Tapeur {
         if self.workspace.composer.is_none() {
             self.navigation_input(ui.ctx());
             if !self.media.preview_open()
-                && self.view != View::Messages
-                && ui.input(|i| !i.raw.dropped_files.is_empty())
+                && !self.busy
+                && !self.signing_in
+                && (ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::N))
+                    || (self.view != View::Messages
+                        && ui.input(|i| !i.raw.dropped_files.is_empty())))
             {
                 self.start_compose(PostKind::New, None);
             }
         }
         self.media.begin(ui.ctx());
         let preview_open = self.media.preview_open() || self.workspace.composer.is_some();
+        if !preview_open {
+            ui.input_mut(|i| i.smooth_scroll_delta.y *= 2.5);
+        }
+        self.check_alerts(ui.ctx());
         self.top_bar(ui, preview_open);
         egui::Panel::left("navigation")
             .exact_size(300.0)
@@ -1454,13 +1721,46 @@ impl Tapeur {
                     self.forward_wheel(ui, ui.max_rect().expand(20.0));
                 }
                 ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new("tapeur")
-                            .size(32.0)
-                            .strong()
-                            .color(theme::ACCENT),
+                    let compact = ui.available_height() < 620.;
+                    let height = if compact { 38. } else { 52. };
+                    let (brand, home) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), height),
+                        egui::Sense::click(),
                     );
-                    let compact = ui.available_height() < 500.;
+                    let tile = egui::Rect::from_center_size(
+                        brand.left_center() + egui::vec2(30., 0.),
+                        egui::Vec2::splat(height),
+                    );
+                    egui::Image::from_texture(&self.logo).paint_at(ui, tile);
+                    ui.painter().text(
+                        brand.left_center() + egui::vec2(62., 0.),
+                        egui::Align2::LEFT_CENTER,
+                        "tapeur",
+                        egui::FontId::proportional(30.),
+                        theme::ACCENT,
+                    );
+                    home.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::Role::Button,
+                            ui.is_enabled(),
+                            "Tapeur Home",
+                        )
+                    });
+                    if home.has_focus() || home.hovered() {
+                        ui.painter().line_segment(
+                            [brand.left_bottom(), brand.right_bottom()],
+                            egui::Stroke::new(2., theme::ACCENT),
+                        );
+                    }
+                    if home
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Home · Back to top")
+                        .clicked()
+                        && !self.busy
+                    {
+                        self.navigate(View::Home);
+                        self.scroll_to = Some(0.);
+                    }
                     if compact {
                         ui.spacing_mut().item_spacing.y = 3.;
                     } else {
@@ -1470,21 +1770,24 @@ impl Tapeur {
                     for view in [
                         View::Home,
                         View::Following,
+                        View::Notifications,
                         View::Messages,
                         View::Bookmarks,
                         View::Profile,
                         View::Account,
                     ] {
-                        if motion_button(
+                        let nav = motion_button(
                             ui,
                             view.title(),
                             Some(view),
                             self.view == view,
                             !self.busy,
                             egui::vec2(width, if compact { 34. } else { 50. }),
-                        )
-                        .clicked()
-                        {
+                        );
+                        if view == View::Notifications {
+                            self.workspace.alerts.badge(ui, &nav);
+                        }
+                        if nav.clicked() {
                             self.navigate(view);
                         }
                     }
@@ -1493,7 +1796,11 @@ impl Tapeur {
                     )
                     .fill(theme::ACCENT)
                     .min_size(egui::vec2(width, if compact { 38. } else { 48. }));
-                    if ui.add_enabled(!self.busy, post).clicked() {
+                    if ui
+                        .add_enabled(!self.busy, post)
+                        .on_hover_text("New post (Ctrl+N)")
+                        .clicked()
+                    {
                         self.start_compose(PostKind::New, None);
                     }
                     let status = if self.sample {
@@ -1501,7 +1808,7 @@ impl Tapeur {
                     } else if self.workspace.active.is_some() {
                         "Authorized account"
                     } else if self.connected {
-                        "Reader mode"
+                        "Signed in"
                     } else if self.workspace.external {
                         "Browser mode"
                     } else {
@@ -1511,7 +1818,19 @@ impl Tapeur {
                         (ui.available_height() - if compact { 87. } else { 105. }).max(0.),
                     );
                     if self.workspace.notice.is_empty() {
-                        ui.colored_label(theme::DIM, status);
+                        egui::Frame::new()
+                            .fill(theme::SURFACE)
+                            .corner_radius(14)
+                            .inner_margin(egui::Margin::symmetric(12, 4))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(status).size(14.).color(
+                                    if self.connected && !self.sample {
+                                        theme::ACCENT
+                                    } else {
+                                        theme::DIM
+                                    },
+                                ));
+                            });
                     } else if ui
                         .add(
                             egui::Button::new(
@@ -1528,12 +1847,19 @@ impl Tapeur {
                     self.switcher(ui);
                 });
             });
+        let embedded = self.view == View::Messages
+            && (!self.connected || self.workspace.reader.is_some())
+            && !self.sample
+            && self.workspace.active.is_none()
+            && !self.workspace.external;
+        self.workspace.chat.pause(!embedded || preview_open);
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG))
             .show(ui, |ui| {
                 if preview_open {
                     ui.disable();
                 }
+                if embedded { if !preview_open { self.workspace.chat.show(ui,self.workspace.reader.as_ref()); } return; }
                 self.anchor_prefix(ui);
                 let mut scroll = egui::ScrollArea::vertical()
                     .id_salt((&self.workspace.active,self.view, &self.profile_handle, &self.post_id))
@@ -1627,15 +1953,30 @@ impl Tapeur {
                             }
                             match self.view {
                                 View::Account => self.account(ui),
+                                View::Notifications => {
+                                    if self.connected && !self.sample && self.workspace.active.is_none(){
+                                        ui.horizontal_wrapped(|ui|{
+                                            for (active,label) in [(false,"Mentions and replies"),(true,"Likes and reposts")] {
+                                                if ui.add_enabled(!self.busy,egui::Button::new(label).selected(self.workspace.activity==active)).clicked() && active!=self.workspace.activity {
+                                                    self.workspace.activity=active;self.posts.clear();self.cursor=None;self.load(false);
+                                                }
+                                            }
+                                            if ui.add_enabled(!self.busy,egui::Button::new("Refresh")).clicked(){self.load(false);}
+                                        });
+                                        ui.checkbox(&mut self.workspace.alerts.paused,"Pause notification checks");
+                                        if self.workspace.activity {ui.colored_label(theme::DIM,"Totals on your recent posts · Dates are post dates");}
+                                        self.feed(ui);
+                                    }else{ui.label(if self.sample {"Offline sample · No live alerts"}else{"Sign in with X to see notifications."});}
+                                }
                                 View::Messages => {
-                                    if let Some(me) = self.workspace.me().cloned() {
+                                    if self.connected && self.workspace.active.is_none() && !self.workspace.external && !self.sample {if ui.add_enabled(!self.busy,egui::Button::new("Retry account lookup")).clicked(){self.load(false);}} else if let Some(me) = self.workspace.me().cloned() {
                                         if let Some(request) = self.workspace.inbox.show(ui, &me, self.busy) {
                                             self.dispatch(Work::Mail(request));
                                         }
                                     } else {
                                         ui.heading("Messages on X");
                                         ui.label("Read and send messages directly on X. Check the account shown there before sending.");
-                                        if ui.add_enabled(!self.busy, egui::Button::new(if self.workspace.external {"Open messages in browser"}else{"Open messages in Tapeur"})).clicked() {
+                                        if ui.add_enabled(!self.busy, egui::Button::new("Open messages in browser")).clicked() {
                                             self.browser_action(web::Destination::Messages);
                                         }
                                     }
@@ -1657,6 +1998,9 @@ impl Tapeur {
         self.media.end(ui.ctx());
         self.media.show_preview(ui.ctx());
         self.show_composer(ui.ctx());
+        if !preview_open && self.workspace.composer.is_none() && !self.workspace.alerts.searching {
+            self.workspace.alerts.toast(ui.ctx());
+        }
     }
 }
 impl eframe::App for Tapeur {
@@ -1721,6 +2065,7 @@ mod tests {
         let (tx, commands) = mpsc::channel();
         let (events, rx) = mpsc::channel();
         let app = Tapeur {
+            logo: theme::logo(ctx),
             tx,
             rx,
             remember_web: false,
@@ -1759,26 +2104,46 @@ mod tests {
     }
 
     #[test]
-    fn startup_reopens_only_remembered_web_home() {
-        let (mut app, events, commands) = offline_app(&egui::Context::default());
+    fn native_notifications_search_only_the_reader_handle() {
+        let ctx = egui::Context::default();
+        let (mut app, _events, commands) = offline_app(&ctx);
+        app.busy = false;
+        app.connected = true;
+        app.signing_in = false;
+        app.workspace.reader = Some(api::Profile {
+            handle: "owner".into(),
+            ..Default::default()
+        });
+        app.navigate(View::Notifications);
+        assert!(
+            matches!(commands.try_recv(),Ok(Command::Feed{kind,query,..}) if kind=="search" && query=="@owner OR to:owner")
+        );
+        assert!(
+            draw_offline(&ctx, &mut app, 1200., vec![])
+                .iter()
+                .any(|s| s == "Mentions and replies")
+        );
+    }
+    #[test]
+    fn reader_messages_stay_inside_tapeur() {
+        let ctx = egui::Context::default();
+        let (mut app, _events, commands) = offline_app(&ctx);
         app.busy = false;
         app.signing_in = false;
-        app.restore_web_on_launch();
-        app.remember_web = true;
-        app.sample = true;
-        app.restore_web_on_launch();
-        assert!(commands.try_recv().is_err());
-        app.sample = false;
-        app.restore_web_on_launch();
+        app.connected = true;
+        app.workspace.reader = Some(api::Profile {
+            handle: "owner".into(),
+            ..Default::default()
+        });
+        app.navigate(View::Messages);
+        let labels = draw_offline(&ctx, &mut app, 1200., vec![]);
         assert!(
-            matches!(commands.try_recv(),Ok(Command::XWindow(url,true)) if url=="https://x.com/home")
+            labels
+                .iter()
+                .any(|s| s == "Remember Messages on this device")
         );
-        assert!(app.busy);
-        events.send(Event::XWindow(false)).unwrap();
-        app.events();
-        assert!(!app.busy && app.remember_web && commands.try_recv().is_err());
+        assert!(commands.try_recv().is_err());
     }
-
     #[test]
     fn browser_mode_keeps_draft_and_never_queues_api_work() {
         let ctx = egui::Context::default();
@@ -1816,6 +2181,75 @@ mod tests {
         app.events();
         app.sample = true;
         assert!(app.open_web(web::Destination::Messages).is_err());
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn reader_mode_queues_headless_actions_and_never_opens_x() {
+        let (mut app, events, commands) = offline_app(&egui::Context::default());
+        app.busy = false;
+        app.signing_in = false;
+        app.connected = true;
+        app.dispatch(Work::React("42".into(), Reaction::Like, true));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Reader(Work::React(id, Reaction::Like, true))) if id == "42"
+        ));
+        assert!(app.busy);
+        events
+            .send(Event::Reader(Box::new(accounts::Done::React(
+                "42".into(),
+                Reaction::Like,
+                true,
+                Ok(()),
+            ))))
+            .unwrap();
+        app.events();
+        assert!(!app.busy);
+        assert_eq!(app.workspace.notice, "Liked");
+        app.workspace.composer = Some(composer::Composer::new(PostKind::New, None));
+        app.dispatch(Work::Publish(social::Draft {
+            text: "hello".into(),
+            kind: PostKind::New,
+            files: Vec::new(),
+        }));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Reader(Work::Publish(_)))
+        ));
+        assert!(app.busy);
+        events
+            .send(Event::Reader(Box::new(accounts::Done::Publish(
+                social::Draft {
+                    text: "hello".into(),
+                    kind: PostKind::New,
+                    files: Vec::new(),
+                },
+                Ok("7".into()),
+            ))))
+            .unwrap();
+        app.events();
+        assert!(!app.busy && app.workspace.composer.is_none());
+        assert_eq!(app.workspace.notice, "Published on X");
+    }
+
+    #[test]
+    fn startup_auto_restores_saved_sign_in_outside_sample_mode() {
+        let (mut app, _events, commands) = offline_app(&egui::Context::default());
+        app.busy = false;
+        app.message.clear();
+        app.restore_saved_sign_in();
+        assert!(app.busy);
+        assert!(matches!(commands.try_recv(), Ok(Command::Restore)));
+        assert!(app.message.contains("Restoring saved sign-in"));
+
+        let (mut app, _events, commands) = offline_app(&egui::Context::default());
+        app.sample = true;
+        app.busy = false;
+        app.message.clear();
+        app.restore_saved_sign_in();
+        assert!(!app.busy);
+        assert!(app.message.is_empty());
         assert!(commands.try_recv().is_err());
     }
 
@@ -1941,7 +2375,9 @@ mod tests {
                     app.feed(ui);
                     assert!(
                         ui.min_rect().width() <= 432.0,
-                        "feed/profile must fit the minimum window content width"
+                        "feed/profile must fit the minimum window content width: {:?} {:?}",
+                        app.view,
+                        ui.min_rect()
                     );
                     app.media.end(&ctx);
                 },
@@ -2236,6 +2672,26 @@ mod tests {
         assert_eq!(app.posts[0].likes, 5);
     }
     #[test]
+    fn only_ranked_home_adds_older_recommendations() {
+        for view in [View::Home, View::Following] {
+            let (mut app, _, _) = offline_app(&egui::Context::default());
+            app.view = view;
+            let post = |id: i64| api::Post {
+                id: id.to_string(),
+                created_unix: Some(id),
+                ..Default::default()
+            };
+            app.posts = vec![post(10)];
+            app.prepend(Ok(api::Page {
+                posts: vec![post(10), post(3), post(3)],
+                cursor: None,
+                profile: None,
+            }));
+            assert_eq!(app.posts.len(), if view == View::Home { 2 } else { 1 });
+            assert_eq!(app.workspace.prefix, 0);
+        }
+    }
+    #[test]
     fn new_posts_keep_the_reading_position_and_bottom_cursor() {
         let ctx = egui::Context::default();
         theme::install(&ctx);
@@ -2291,7 +2747,8 @@ mod tests {
             ))
             .unwrap();
         let after = frame(&mut app);
-        assert_eq!(app.posts.len(), 18);
+        assert_eq!(app.posts.len(), 19);
+        assert_eq!(app.posts[2].id, "18");
         assert_eq!(app.cursor.as_deref(), Some("older"));
         assert!((after.y - before.y).abs() < 1., "{before:?} -> {after:?}");
         assert!(commands.try_recv().is_err());
@@ -2428,6 +2885,59 @@ mod tests {
     }
 
     #[test]
+    fn inline_draft_survives_modal_post_and_failed_send() {
+        let ctx = egui::Context::default();
+        let (mut app, _events, commands) = offline_app(&ctx);
+        app.connected = true;
+        app.busy = false;
+        app.signing_in = false;
+        app.view = View::Home;
+        draw_offline(&ctx, &mut app, 1200., vec![]);
+        assert!(app.workspace.inline.is_some());
+        let draft = || social::Draft {
+            text: "test".into(),
+            kind: PostKind::New,
+            files: vec![],
+        };
+        app.start_compose(PostKind::New, None);
+        app.completed(accounts::Done::Publish(draft(), Ok("7".into())));
+        assert!(app.workspace.inline.is_some() && app.workspace.composer.is_none());
+        app.completed(accounts::Done::Publish(draft(), Err("offline".into())));
+        assert!(app.workspace.inline.is_some() && app.workspace.inline_error.is_some());
+        app.completed(accounts::Done::Publish(draft(), Ok("8".into())));
+        assert!(app.workspace.inline.is_none() && app.workspace.inline_error.is_none());
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn desktop_shortcuts_only_focus_or_compose() {
+        let ctx = egui::Context::default();
+        let (mut app, _events, commands) = offline_app(&ctx);
+        app.busy = false;
+        app.signing_in = false;
+        app.connected = true;
+        assert_eq!(app.logo.resolution_vec2(), egui::Vec2::splat(256.));
+        let press = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        };
+        draw_offline(&ctx, &mut app, 1200., vec![press(egui::Key::K)]);
+        draw_offline(
+            &ctx,
+            &mut app,
+            1200.,
+            vec![egui::Event::Text("test".into())],
+        );
+        assert_eq!(app.search_draft, "test");
+        draw_offline(&ctx, &mut app, 1200., vec![press(egui::Key::N)]);
+        assert!(app.workspace.composer.is_some());
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
     fn toolbar_search_submits_only_on_enter_and_restores_history() {
         let ctx = egui::Context::default();
         theme::install(&ctx);
@@ -2533,7 +3043,7 @@ mod tests {
         );
         app.navigate(View::Home);
         let base = app.posts[1].clone();
-        app.posts = (0..24)
+        app.posts = (0..60)
             .map(|i| {
                 let mut post = base.clone();
                 post.id = format!("{}", 8000 + i);
@@ -2566,7 +3076,7 @@ mod tests {
                 );
             }
             assert!(
-                app.scroll > before,
+                app.scroll > before + 540.,
                 "scroll should work at {pos:?}: {} <= {before}",
                 app.scroll
             );
@@ -2591,6 +3101,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn nested_replies_follow_parents_without_duplicate_mentions() {
+        let row = |id: &str, parent: &str| api::Post {
+            id: id.into(),
+            reply_to_id: Some(parent.into()),
+            ..Default::default()
+        };
+        let posts = [
+            row("b", "a"),
+            row("a", "root"),
+            row("c", "root"),
+            row("d", "b"),
+            row("e", "e"),
+        ];
+        assert_eq!(
+            reply_order(&posts),
+            [
+                (1, None, 0),
+                (0, Some(1), 1),
+                (3, Some(0), 2),
+                (2, None, 0),
+                (4, None, 0)
+            ]
+        );
+        let mut p = api::Post {
+            reply_to: Some("alice".into()),
+            text: "@Alice hi @bob".into(),
+            ..Default::default()
+        };
+        assert_eq!(reply_body(&p), "hi @bob");
+        p.text = "@alice2 hi".into();
+        assert_eq!(reply_body(&p), p.text);
+    }
     #[test]
     fn replies_are_flat_rows_in_one_shared_card() {
         let ctx = egui::Context::default();
@@ -2632,6 +3175,7 @@ mod tests {
                 _ => {}
             }
         }
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::LineSegment{points,stroke} if stroke.color==theme::ACCENT && points[0].x==points[1].x && points[1].y-points[0].y>48.)));
         output.drop_without_applying_deltas();
         assert_eq!(fills, 1, "parent and reply share a single filled box");
         assert_eq!(rectangles.len(), 2);
@@ -2666,7 +3210,7 @@ mod tests {
                 post_card(ui, &mut media, &post, false, true);
             },
         );
-        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == theme::BG && rect.rect.width() > 300.0)));
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == theme::BG && (300.0..=520.1).contains(&rect.rect.width()))));
         output.drop_without_applying_deltas();
     }
 
@@ -2763,6 +3307,29 @@ mod tests {
         output.drop_without_applying_deltas();
     }
 
+    #[test]
+    fn identity_before_home_and_profile_tab_failure_preserve_position() {
+        let (mut app, events, _commands) = offline_app(&egui::Context::default());
+        app.connected = true;
+        events
+            .send(Event::Identity(Box::new(api::Profile {
+                handle: "owner".into(),
+                ..Default::default()
+            })))
+            .unwrap();
+        app.events();
+        assert_eq!(app.workspace.reader.as_ref().unwrap().handle, "owner");
+        app.busy = false;
+        app.view = View::Profile;
+        app.scroll = 212.;
+        app.posts = sample::page(false).posts;
+        app.change_profile_tab(ProfileTab::Answer);
+        assert!(!app.posts.is_empty());
+        assert_eq!(app.scroll_to, Some(212.));
+        app.receive_page(false, Err("offline".into()));
+        assert_eq!(app.profile_tab, ProfileTab::Posts);
+        assert_eq!(app.scroll_to, Some(212.));
+    }
     #[test]
     fn profile_tabs_route_and_history_restores_selection() {
         let ctx = egui::Context::default();

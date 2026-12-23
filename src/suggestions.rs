@@ -73,6 +73,8 @@ fn fetch(
 
 #[derive(Default)]
 pub struct Suggestions {
+    pub reader: bool,
+    seen: Vec<(Person, bool)>,
     open: bool,
     query: String,
     due: f64,
@@ -102,8 +104,51 @@ impl Suggestions {
         }
     }
 
+    pub fn remember(&mut self, posts: &[api::Post]) {
+        // ponytail: bounded session history, not a complete following directory.
+        for post in posts
+            .iter()
+            .flat_map(|p| [Some(p), p.reply_parent.as_deref(), p.quote.as_deref()])
+            .flatten()
+        {
+            if !api::valid_handle(&post.handle) {
+                continue;
+            }
+            let prior = self
+                .seen
+                .iter()
+                .position(|(p, _)| p.handle.eq_ignore_ascii_case(&post.handle))
+                .map(|idx| self.seen.remove(idx).1);
+            self.seen.push((
+                Person {
+                    handle: post.handle.clone(),
+                    name: post.name.chars().take(100).collect(),
+                },
+                post.follows_author.or(prior).unwrap_or(false),
+            ));
+            if self.seen.len() > 2000 {
+                self.seen.remove(0);
+            }
+        }
+        self.filter();
+    }
     fn filter(&mut self) {
         self.matches.clear();
+        if self.reader {
+            for (i, (person, _)) in self.seen.iter().enumerate().rev() {
+                if person.handle.to_ascii_lowercase().contains(&self.query)
+                    || person.name.to_lowercase().contains(&self.query)
+                {
+                    self.matches.push(i);
+                }
+            }
+            self.matches.sort_by_key(|&i| {
+                let (p, followed) = &self.seen[i];
+                let h = p.handle.to_ascii_lowercase();
+                (!followed, h != self.query, !h.starts_with(&self.query))
+            });
+            return;
+        }
         let Some(people) = &self.following else {
             return;
         };
@@ -126,6 +171,14 @@ impl Suggestions {
     }
 
     fn rows(&self) -> Vec<(&Person, bool)> {
+        if self.reader {
+            return self
+                .matches
+                .iter()
+                .take(7)
+                .map(|&i| (&self.seen[i].0, self.seen[i].1))
+                .collect();
+        }
         let mut rows: Vec<(&Person, bool)> = Vec::new();
         let following = self.following.as_deref().unwrap_or_default();
         let local = self.matches.iter().take(4).map(|&i| (&following[i], true));
@@ -213,11 +266,13 @@ impl Suggestions {
         let mut picked = None;
         let mut retry = false;
         let rows = self.rows();
-        let can_search = !sample && self.query.chars().count() >= 2;
+        let can_search = !sample && !self.reader && self.query.chars().count() >= 2;
         let status = if let Some(error) = &self.error {
             Some(error.as_str())
         } else if can_search && self.pending.is_some() {
             Some("Looking up accounts…")
+        } else if self.reader && rows.is_empty() {
+            Some("No known accounts. Enter searches posts.")
         } else if rows.is_empty() && (sample || self.results().is_some()) {
             Some("No accounts found. Enter searches posts.")
         } else {
@@ -325,6 +380,28 @@ mod tests {
         assert!(state.request(&ctx, 10.).is_none());
     }
 
+    #[test]
+    fn reader_orders_known_follows_before_exact_matches() {
+        let mut s = Suggestions {
+            reader: true,
+            query: "sam".into(),
+            ..Default::default()
+        };
+        let person = |h: &str, f| api::Post {
+            handle: h.into(),
+            follows_author: f,
+            ..Default::default()
+        };
+        s.remember(&[
+            person("sam", None),
+            person("sammy", Some(true)),
+            person("Sammy", None),
+        ]);
+        let rows = s.rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0.handle, "Sammy");
+        assert!(rows[0].1);
+    }
     #[test]
     fn sample_row_click_opens_handle_without_a_request() {
         let ctx = egui::Context::default();

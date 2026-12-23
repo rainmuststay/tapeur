@@ -7,7 +7,7 @@ use std::{collections::HashMap, sync::Arc};
 const FIELDS: &[(&str, &str)] = &[
     (
         "tweet.fields",
-        "author_id,created_at,public_metrics,attachments,referenced_tweets,in_reply_to_user_id,note_tweet",
+        "author_id,created_at,public_metrics,attachments,referenced_tweets,in_reply_to_user_id,note_tweet,entities",
     ),
     (
         "expansions",
@@ -295,10 +295,15 @@ impl<'a> Expansions<'a> {
         let created = date(&tweet["created_at"]);
         Some(Post {
             id: tweet["id"].as_str().filter(|s| valid_id(s))?.into(),
-            text: tweet["note_tweet"]["text"]
-                .as_str()
-                .or_else(|| tweet["text"].as_str())?
-                .into(),
+            text: crate::text_links::expand_urls(
+                tweet["note_tweet"]["text"]
+                    .as_str()
+                    .or_else(|| tweet["text"].as_str())?,
+                [
+                    &tweet["entities"]["urls"],
+                    &tweet["note_tweet"]["entities"]["urls"],
+                ],
+            ),
             handle: user["username"].as_str()?.into(),
             name: user["name"].as_str().unwrap_or_default().into(),
             avatar: image(&user["profile_image_url"]),
@@ -341,13 +346,7 @@ fn parse_media(media: &Value) -> Option<Media> {
         .filter(|v| v["content_type"] == "video/mp4")
         .filter_map(|v| Some((v["bit_rate"].as_u64().unwrap_or(0), v["url"].as_str()?)))
         .filter(|(_, url)| valid_url(url, true))
-        .min_by_key(|&(rate, _)| {
-            if rate <= 2_200_000 {
-                (false, 2_200_000 - rate)
-            } else {
-                (true, rate)
-            }
-        })
+        .max_by_key(|&(rate, _)| rate)
         .map(|(_, url)| url.to_owned());
     if preview.is_none() && playback.is_none() {
         return None;

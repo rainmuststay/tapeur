@@ -106,7 +106,12 @@ impl Native {
             } else {
                 16.0 / 9.0
             };
-            let width = 640.0f32.min(360.0 * aspect);
+            let (long, short): (f32, f32) = if looping { (640., 360.) } else { (1280., 720.) };
+            let width = if aspect >= 1. {
+                long.min(short * aspect)
+            } else {
+                short.min(long * aspect)
+            };
             let size = [width as usize, (width / aspect) as usize];
             let mut player = Self {
                 mpv: mpv_create(),
@@ -826,7 +831,7 @@ mod tests {
         let portrait = portrait.frame.expect("portrait frame");
         assert_eq!(
             portrait.pixels().len(),
-            202 * 360,
+            360 * 640,
             "portrait render must preserve aspect, not force 16:9"
         );
         player.stop();

@@ -1,1 +1,13 @@
 /target/
+node_modules/
+.cache/
+*.tmp
+scratch/
+.DS_Store
+Thumbs.db
+*.mp4
+AGENTS.md
+user_promote.md
+.env
+.env.*
+*.har

@@ -1,4 +1,5 @@
-//! X API v2 chunked uploads. Run on the composer's worker, not the UI thread.
+//! Chunked media uploads: official API v2 and the legacy web upload host.
+//! Run on the composer's worker, not the UI thread.
 use crate::social::{self, Attachment};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{ImageFormat, ImageReader};
@@ -69,7 +70,11 @@ fn prepare(files: &[Attachment]) -> Result<Vec<Media>, String> {
     let mut prepared = Vec::new();
     for file in files {
         let media = match file {
+            #[cfg(test)]
             Attachment::BuiltIn(_, bytes) => inspect(Cursor::new(*bytes), bytes.len() as u64)?,
+            Attachment::Pasted(_, bytes) => {
+                inspect(Cursor::new(bytes.clone()), bytes.len() as u64)?
+            }
             Attachment::Path(path) => {
                 if !path.is_file() {
                     return Err(READ_ERROR.into());
@@ -93,7 +98,8 @@ fn prepare(files: &[Attachment]) -> Result<Vec<Media>, String> {
 fn check(response: &Value) -> Result<(), String> {
     if response
         .get("errors")
-        .is_some_and(|e| e.as_array().is_none_or(|a| !a.is_empty()))
+        .is_some_and(|e| !e.is_null() && e.as_array().is_none_or(|a| !a.is_empty()))
+        || response.get("error").is_some_and(|e| !e.is_null())
     {
         return Err("X rejected the media upload.".into());
     }
@@ -188,6 +194,125 @@ pub fn upload(token: &str, files: &[Attachment]) -> Result<Vec<String>, String> 
     Ok(ids)
 }
 
+pub enum ReaderCall<'a> {
+    Init {
+        mime: &'static str,
+        category: &'static str,
+        size: u64,
+    },
+    Append {
+        id: &'a str,
+        index: u64,
+        chunk: &'a [u8],
+    },
+    Finalize {
+        id: &'a str,
+    },
+    Status {
+        id: &'a str,
+    },
+}
+
+fn legacy_id(response: &Value) -> Result<String, String> {
+    check(response)?;
+    let id = match response.get("media_id_string") {
+        Some(value) if !value.is_null() => value.as_str().map(str::to_owned),
+        _ => response.get("media_id").and_then(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| value.as_u64().map(|number| number.to_string()))
+        }),
+    }
+    .filter(|id| (1..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()))
+    .ok_or(INVALID)?;
+    Ok(id)
+}
+
+fn legacy_processing(
+    response: &Value,
+    id: &str,
+    finalized: bool,
+) -> Result<Option<Duration>, String> {
+    check(response)?;
+    if let Some(returned) = response.get("media_id_string").and_then(Value::as_str)
+        && returned != id
+    {
+        return Err(INVALID.into());
+    }
+    if let Some(returned) = response.get("media_id").and_then(Value::as_u64)
+        && returned.to_string() != id
+    {
+        return Err(INVALID.into());
+    }
+    let Some(info) = response
+        .get("processing_info")
+        .filter(|value| !value.is_null())
+    else {
+        return if finalized {
+            Ok(None)
+        } else {
+            Err(INVALID.into())
+        };
+    };
+    match info["state"].as_str() {
+        Some("succeeded") => Ok(None),
+        Some("pending" | "in_progress") => {
+            let seconds = info["check_after_secs"].as_u64().unwrap_or(2).max(1);
+            Ok(Some(Duration::from_secs(seconds)))
+        }
+        Some("failed") => Err("X could not process this media.".into()),
+        _ => Err(INVALID.into()),
+    }
+}
+
+pub fn upload_reader(
+    files: &[Attachment],
+    mut call: impl FnMut(ReaderCall<'_>) -> Result<Value, String>,
+) -> Result<Vec<String>, String> {
+    let mut ids = Vec::new();
+    for mut media in prepare(files)? {
+        let init = call(ReaderCall::Init {
+            mime: media.mime,
+            category: media.category,
+            size: media.size,
+        })?;
+        let id = legacy_id(&init)?;
+        let mut buffer = vec![0; media.size.min(CHUNK as u64) as usize];
+        let mut remaining = media.size;
+        let mut index = 0;
+        while remaining > 0 {
+            let len = remaining.min(CHUNK as u64) as usize;
+            let chunk = &mut buffer[..len];
+            media.source.read_exact(chunk).map_err(|_| READ_ERROR)?;
+            remaining -= len as u64;
+            if remaining == 0 && media.source.read(&mut [0]).map_err(|_| READ_ERROR)? != 0 {
+                return Err("Media size changed during upload.".into());
+            }
+            let append = call(ReaderCall::Append {
+                id: &id,
+                index,
+                chunk,
+            })?;
+            check(&append)?;
+            index += 1;
+        }
+        let result = call(ReaderCall::Finalize { id: &id })?;
+        let mut delay = legacy_processing(&result, &id, true)?;
+        let started = Instant::now();
+        while let Some(wait) = delay {
+            if wait >= Duration::from_secs(300).saturating_sub(started.elapsed()) {
+                return Err("X media processing timed out.".into());
+            }
+            std::thread::sleep(wait);
+            let status = call(ReaderCall::Status { id: &id })?;
+            delay = legacy_processing(&status, &id, false)?;
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,5 +395,70 @@ mod tests {
         assert!(processing(&state("unknown"), "42", true).is_err());
         assert!(processing(&json!({"data":{"id":"42"}}), "42", false).is_err());
         assert!(processing(&json!({"data":{"id":"42"},"errors":[{}]}), "42", true).is_err());
+    }
+
+    #[test]
+    fn reader_upload_chunks_and_accepts_legacy_responses() {
+        let mut photo = include_bytes!("fixtures/photo.png").to_vec();
+        photo.resize(CHUNK + 2, 0);
+        let file = Attachment::Pasted("pasted-image.png", std::sync::Arc::from(photo.as_slice()));
+        let mut calls = Vec::new();
+        let mut sent = Vec::new();
+        let mut segments = 0;
+        let ids = upload_reader(&[file], |call| match call {
+            ReaderCall::Init {
+                mime,
+                category,
+                size,
+            } => {
+                calls.push("init");
+                assert_eq!(mime, "image/png");
+                assert_eq!(category, "tweet_image");
+                assert_eq!(size, photo.len() as u64);
+                Ok(json!({"media_id": 99, "media_id_string": "99"}))
+            }
+            ReaderCall::Append { id, index, chunk } => {
+                calls.push("append");
+                assert_eq!(id, "99");
+                assert_eq!(index, segments);
+                segments += 1;
+                sent.extend_from_slice(chunk);
+                Ok(json!({}))
+            }
+            ReaderCall::Finalize { id } => {
+                calls.push("finalize");
+                assert_eq!(id, "99");
+                Ok(json!({"media_id_string": "99", "processing_info": {"state": "succeeded"}}))
+            }
+            ReaderCall::Status { .. } => panic!("unexpected status poll"),
+        })
+        .unwrap();
+        assert_eq!(ids, vec!["99".to_string()]);
+        assert_eq!(calls, ["init", "append", "append", "finalize"]);
+        assert_eq!(segments, 2);
+        assert_eq!(sent, photo);
+
+        assert_eq!(legacy_id(&json!({"media_id": 123})).unwrap(), "123");
+        assert_eq!(
+            legacy_id(&json!({"media_id_string": "456"})).unwrap(),
+            "456"
+        );
+        assert!(legacy_id(&json!({"media_id": "bad"})).is_err());
+        assert!(legacy_id(&json!({"errors": [{}]})).is_err());
+
+        let state = |name| json!({"media_id_string": "99", "processing_info": {"state": name, "check_after_secs": 3}});
+        assert_eq!(
+            legacy_processing(&state("pending"), "99", false).unwrap(),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            legacy_processing(&state("succeeded"), "99", false).unwrap(),
+            None
+        );
+        assert!(legacy_processing(&state("failed"), "99", false).is_err());
+        assert!(legacy_processing(&state("unknown"), "99", true).is_err());
+        assert!(legacy_processing(&json!({"media_id_string": "100"}), "99", true).is_err());
+        assert!(legacy_processing(&json!({"media_id_string": "99"}), "99", false).is_err());
+        assert!(legacy_processing(&json!({"errors": [{}]}), "99", true).is_err());
     }
 }

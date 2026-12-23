@@ -80,6 +80,24 @@ pub fn run(accounts: &mut oauth::Accounts, id: &str, work: Work) -> Done {
     }
 }
 
+pub fn reader(client: Option<&mut api::Client>, work: Work) -> Done {
+    match work {
+        Work::Publish(draft) => {
+            let result = client
+                .ok_or_else(|| "Sign in to X first.".to_string())
+                .and_then(|c| c.publish(&draft));
+            Done::Publish(draft, result)
+        }
+        Work::React(post, kind, on) => {
+            let result = client
+                .ok_or_else(|| "Sign in to X first.".to_string())
+                .and_then(|c| c.react(&post, kind, on));
+            Done::React(post, kind, on, result)
+        }
+        Work::Read(..) | Work::Mail(..) => unreachable!("only actions use the reader write path"),
+    }
+}
+
 #[derive(Default)]
 pub struct Workspace {
     pub people: Vec<Profile>,
@@ -89,8 +107,14 @@ pub struct Workspace {
     pub windows_started: bool,
     confirm_reset: bool,
     pub reader: Option<Profile>,
+    pub previous_tab: Option<ProfileTab>,
+    pub activity: bool,
+    pub alerts: crate::alerts::Alerts,
     pub composer: Option<composer::Composer>,
+    pub inline: Option<composer::Composer>,
+    pub inline_error: Option<String>,
     pub inbox: messages::Messages,
+    pub chat: crate::chat::Chat,
     pub suggestions: crate::suggestions::Suggestions,
     pub notice: String,
     pub post_link: String,
@@ -269,7 +293,7 @@ impl Tapeur {
                 .add_enabled(
                     !self.busy,
                     Button::new(if self.connected {
-                        "Reader mode · Account"
+                        "My account"
                     } else {
                         "Connect account"
                     })
@@ -389,7 +413,7 @@ impl Tapeur {
     }
     pub fn web_sign_in(&mut self, ui: &mut egui::Ui) {
         ui.label(
-            "X in Tapeur has its own sign-in, separate from the reader and your regular browser.",
+            "X in Tapeur has its own sign-in, separate from the main account and your regular browser.",
         );
         ui.add_enabled_ui(!self.busy,|ui|{
             if self.remember_web {
@@ -457,8 +481,12 @@ impl Tapeur {
         }
         ui.add_space(12.);
         if self.workspace.active.is_none() {
-            ui.heading("X windows · No API credits");
-            ui.label("Check the active account in the X window before confirming.");
+            ui.heading("X windows · Optional");
+            ui.label(if self.connected {
+                "Likes, reposts, replies and quotes post directly from Tapeur. The X window is only for browsing the site."
+            } else {
+                "Sign in to post directly. Without a session, actions confirm in the X window."
+            });
             ui.add_enabled_ui(!self.busy, |ui| {
                 ui.checkbox(
                     &mut self.workspace.external,
@@ -519,7 +547,8 @@ impl Tapeur {
         } else {
             None
         };
-        self.workspace.composer = Some(composer::Composer::new(kind, target));
+        self.workspace.composer =
+            Some(composer::Composer::new(kind, target).with_sample_mode(self.sample));
     }
     pub fn show_composer(&mut self, ctx: &egui::Context) {
         let Some(composer) = &mut self.workspace.composer else {
@@ -534,10 +563,21 @@ impl Tapeur {
         if handle.is_none() && (self.sample || self.workspace.active.is_some()) {
             return;
         }
-        match composer.show(ctx, handle, self.busy, self.workspace.error.as_deref()) {
+        let reader = handle.is_none() && self.connected && !self.sample;
+        match composer.show(
+            ctx,
+            handle,
+            reader,
+            self.busy,
+            self.workspace.error.as_deref(),
+        ) {
             Some(composer::Action::Close) if !self.busy => {
                 self.workspace.composer = None;
                 self.workspace.error = None;
+            }
+            Some(composer::Action::Send(draft)) if !self.busy && reader => {
+                self.workspace.error = None;
+                self.dispatch(Work::Publish(draft));
             }
             Some(composer::Action::Send(draft)) if !self.busy && handle.is_none() => {
                 self.workspace.error = self
@@ -555,7 +595,23 @@ impl Tapeur {
         if self.busy {
             return;
         }
-        let Some(me) = self.workspace.me().cloned() else {
+        let me = self.workspace.me().cloned();
+        if me.is_none()
+            && self.workspace.active.is_none()
+            && self.connected
+            && !self.sample
+            && matches!(work, Work::Publish(_) | Work::React(..))
+        {
+            self.workspace.notice.clear();
+            self.workspace.error = None;
+            self.busy = true;
+            if self.tx.send(Command::Reader(work)).is_err() {
+                self.busy = false;
+                self.workspace.notice = "Worker unavailable. Restart Tapeur.".into();
+            }
+            return;
+        }
+        let Some(me) = me else {
             self.navigate(View::Account);
             self.workspace.notice = "Connect an account to use this action.".into();
             return;
@@ -619,8 +675,15 @@ impl Tapeur {
                 .into();
             }
             Done::Publish(draft, result) => match result {
+                Err(error) if self.workspace.composer.is_none() => {
+                    self.workspace.inline_error = Some(error)
+                }
                 Err(error) => self.workspace.error = Some(error),
                 Ok(id) => {
+                    if self.workspace.composer.is_none() {
+                        self.workspace.inline = None;
+                        self.workspace.inline_error = None;
+                    }
                     self.workspace.composer = None;
                     self.workspace.error = None;
                     self.workspace.notice = if self.sample {

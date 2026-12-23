@@ -158,7 +158,7 @@ mod tests {
         assert_eq!(page.posts[0].media[0].kind, api::MediaKind::Video);
         assert_eq!(
             page.posts[0].media[0].playback.as_deref(),
-            Some("https://video.twimg.com/medium.mp4")
+            Some("https://video.twimg.com/large.mp4")
         );
         assert_eq!(page.posts[1].media.len(), 2);
         assert_eq!(page.posts[1].media[0].alt, "A synthetic mountain landscape");

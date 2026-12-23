@@ -147,9 +147,10 @@ fn parse_contracts(
     captured: &BTreeMap<String, Captured>,
     out: &mut BTreeMap<String, Captured>,
 ) -> Result<(), String> {
-    let re = Regex::new(r#"queryId:"([\w-]+)",operationName:"(HomeTimeline|HomeLatestTimeline|SearchTimeline|Bookmarks|UserByScreenName|UserTweets|UserTweetsAndReplies|UserMedia|TweetDetail)",operationType:"query",metadata:\{featureSwitches:(\[[^\]]*\]),fieldToggles:(\[[^\]]*\])"#).unwrap();
+    let re = Regex::new(r#"queryId:"([\w-]+)",operationName:"(HomeTimeline|HomeLatestTimeline|SearchTimeline|Bookmarks|UserByScreenName|UserTweets|UserTweetsAndReplies|UserMedia|TweetDetail|CreateTweet|FavoriteTweet|UnfavoriteTweet|CreateRetweet|DeleteRetweet)",operationType:"(?:query|mutation)",metadata:\{featureSwitches:(\[[^\]]*\]),fieldToggles:(\[[^\]]*\])"#).unwrap();
     for c in re.captures_iter(script) {
         let op = &c[2];
+        let mutation = c[0].contains("operationType:\"mutation\"");
         if let Some(old) = captured.get(op) {
             out.insert(op.into(), old.clone());
             continue;
@@ -184,6 +185,14 @@ fn parse_contracts(
             "UserByScreenName" => {
                 json!({"screen_name":"","withGrokTranslatedBio":enabled("responsive_web_grok_bio_auto_translation_is_enabled")})
             }
+            // Variables are replaced per action; these defaults only keep the contract complete.
+            "CreateTweet" => {
+                json!({"tweet_text":"","media":{"media_entities":[],"possibly_sensitive":false},
+                "semantic_annotation_ids":[],"disallowed_reply_options":null})
+            }
+            "FavoriteTweet" | "UnfavoriteTweet" => json!({"tweet_id":""}),
+            "CreateRetweet" => json!({"tweet_id":"","dark_request":false}),
+            "DeleteRetweet" => json!({"source_tweet_id":"","dark_request":false}),
             // Twikit c3b7220 client/gql.py::_get_user_tweets; IDs/features stay discovered.
             "UserTweetsAndReplies" | "UserMedia" => {
                 json!({"userId":"","count":40,"includePromotedContent":true,
@@ -223,7 +232,7 @@ fn parse_contracts(
         out.insert(
             op.into(),
             Captured {
-                method: "GET".into(),
+                method: if mutation { "POST" } else { "GET" }.into(),
                 path: format!("/i/api/graphql/{}/{op}", &c[1]),
                 params,
                 headers: headers.clone(),
@@ -366,5 +375,43 @@ mod tests {
         .unwrap();
         assert_eq!(out["HomeTimeline"].method, "GET");
         assert_eq!(out["HomeTimeline"].path, "/i/api/graphql/home/HomeTimeline");
+    }
+
+    #[test]
+    fn discovers_mutations_as_signed_posts() {
+        let script = r#"queryId:"q1",operationName:"CreateTweet",operationType:"mutation",metadata:{featureSwitches:["flag","missing"],fieldToggles:["withGrokAnalyze"]}queryId:"q2",operationName:"FavoriteTweet",operationType:"mutation",metadata:{featureSwitches:[],fieldToggles:[]}queryId:"q3",operationName:"UnfavoriteTweet",operationType:"mutation",metadata:{featureSwitches:[],fieldToggles:[]}}queryId:"q4",operationName:"CreateRetweet",operationType:"mutation",metadata:{featureSwitches:[],fieldToggles:[]}queryId:"q5",operationName:"DeleteRetweet",operationType:"mutation",metadata:{featureSwitches:[],fieldToggles:[]}"#;
+        let mut out = BTreeMap::new();
+        parse_contracts(
+            script,
+            &json!({"flag":{"value":true}}),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut out,
+        )
+        .unwrap();
+        for op in [
+            "CreateTweet",
+            "FavoriteTweet",
+            "UnfavoriteTweet",
+            "CreateRetweet",
+            "DeleteRetweet",
+        ] {
+            assert_eq!(out[op].method, "POST", "{op}");
+        }
+        assert_eq!(out["CreateTweet"].path, "/i/api/graphql/q1/CreateTweet");
+        assert_eq!(
+            out["CreateTweet"].params["features"],
+            json!({"flag":true,"missing":false})
+        );
+        assert_eq!(
+            out["CreateTweet"].params["variables"]["media"]["media_entities"],
+            json!([])
+        );
+        assert_eq!(out["FavoriteTweet"].params["variables"]["tweet_id"], "");
+        assert_eq!(out["CreateRetweet"].params["features"], json!({}));
+        assert_eq!(
+            out["DeleteRetweet"].params["variables"]["source_tweet_id"],
+            ""
+        );
     }
 }

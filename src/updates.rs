@@ -38,6 +38,7 @@ impl Tapeur {
         if self.sample || self.workspace.active.is_some() {
             return;
         }
+        self.workspace.suggestions.remember(&page.posts);
         for post in &page.posts {
             self.sync_reactions(post);
             if let Some(parent) = post.reply_parent.as_deref() {
@@ -54,7 +55,10 @@ impl Tapeur {
             || self.workspace.composer.is_some()
             || self.media.preview_open()
             || !(self.connected || self.sample)
-            || matches!(self.view, View::Account | View::Messages | View::Post)
+            || matches!(
+                self.view,
+                View::Account | View::Notifications | View::Messages | View::Post
+            )
         {
             return;
         }
@@ -91,7 +95,11 @@ impl Tapeur {
             if !seen.insert(p.id.clone()) {
                 continue;
             }
-            // Ranked feeds can shuffle older recommendations below the first overlap.
+            // Home is ranked, so older posts after an overlap can still be unseen.
+            if self.view == View::Home && self.workspace.active.is_none() {
+                fresh.push(p);
+                continue;
+            }
             if let (Some(time), Some(cutoff)) = (p.created_unix, latest) {
                 if time < cutoff && p.reposted_by.is_none() {
                     continue;
@@ -106,7 +114,9 @@ impl Tapeur {
             self.workspace.notice = "You're up to date".into();
             return;
         }
-        self.workspace.prefix = n;
+        if self.scroll > 0. {
+            self.workspace.prefix = n;
+        }
         self.posts.splice(..0, fresh);
         self.workspace.notice = format!("{n} new {} above", if n == 1 { "post" } else { "posts" });
         // Never trim the post being read. Allow one extra page at the retention edge.

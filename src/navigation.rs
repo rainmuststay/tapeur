@@ -50,6 +50,21 @@ pub fn icon(p: &egui::Painter, view: View, center: egui::Pos2, color: egui::Colo
                 (-8, 9),
             ]);
         }
+        View::Notifications => {
+            line(&[
+                (-9, 6),
+                (-7, 2),
+                (-7, -4),
+                (-5, -8),
+                (0, -10),
+                (5, -8),
+                (7, -4),
+                (7, 2),
+                (9, 6),
+                (-9, 6),
+            ]);
+            line(&[(-3, 9), (0, 11), (3, 9)]);
+        }
         View::Messages => {
             line(&[(-10, -7), (10, -7), (10, 7), (-10, 7), (-10, -7)]);
             line(&[(-10, -6), (0, 1), (10, -6)]);
@@ -141,7 +156,7 @@ impl Tapeur {
                         && !self.history.is_empty()
                         && !self.future.is_empty();
                     let can_fetch = !self.signing_in
-                        && !matches!(self.view, View::Account | View::Messages | View::Post);
+                        && !matches!(self.view, View::Account | View::Notifications | View::Messages | View::Post);
                     if can_fetch {
                         let rect = egui::Rect::from_center_size(center, vec2(156., 40.));
                         let mut button_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
@@ -178,6 +193,7 @@ impl Tapeur {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let width = (ui.max_rect().right() - center.x - 220.).clamp(90., 360.);
+                        let focus_search = ready && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::K));
                         let field = ui.add_enabled(
                             ready,
                             egui::TextEdit::singleline(&mut self.search_draft)
@@ -201,14 +217,16 @@ impl Tapeur {
                             pos2(field.rect.left() + 19., field.rect.center().y),
                             theme::DIM,
                         );
-                        let enter =
-                            field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if focus_search { field.request_focus(); }
+                        self.workspace.alerts.searching=field.has_focus();
+                        let enter = !focus_search && field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        self.workspace.suggestions.reader = !self.sample && self.workspace.active.is_none();
                         let (request, picked) = self.workspace.suggestions.show(
                             ui,
                             &field,
                             &self.search_draft,
                             self.sample,
-                            ready && !enter && (self.sample || self.workspace.me().is_some()),
+                            ready && !enter,
                         );
                         if let Some(handle) = picked {
                             field.surrender_focus();
@@ -224,7 +242,7 @@ impl Tapeur {
                         }
                         if !field.has_focus() {
                             field.on_hover_text(
-                                "Enter searches posts. Select a suggestion to open a profile.",
+                                "Ctrl+K to focus. Enter searches posts. Select a suggestion to open a profile.",
                             );
                         }
                         if ready && enter {

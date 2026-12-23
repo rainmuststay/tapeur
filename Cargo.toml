@@ -1,13 +1,14 @@
 [package]
 name = "tapeur"
-version = "0.9.4"
+version = "0.16.0"
 edition = "2024"
 
 [dependencies]
+tempfile = "3.27"
 openssl = "0.10"
 base64 = "0.22"
 unicode-segmentation = "1"
-eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "system_fonts", "clipboard", "x11", "wayland"] }
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "system_fonts", "clipboard", "links", "x11", "wayland"] }
 serde_json = "1.0.157"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 url = "2"
@@ -17,6 +18,7 @@ gtk4 = "0.9"
 webkit6 = "0.4"
 xitter-txid = "=0.2.0"
 ureq = { version = "3.6.0", default-features = false, features = ["native-tls", "json"] }
+arboard = { version = "=3.7.0", default-features = false, features = ["image-data"] }
 
 [profile.release]
 lto = "thin"

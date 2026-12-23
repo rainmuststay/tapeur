@@ -291,6 +291,7 @@ struct Playing {
     last_activity: f64,
     pointer_inside: bool,
     controls_focused: bool,
+    volume_open: bool,
     keyboard_controls: bool,
 }
 impl Playing {
@@ -315,6 +316,7 @@ impl Playing {
             last_activity: 0.0,
             pointer_inside: false,
             controls_focused: false,
+            volume_open: false,
             keyboard_controls: false,
         }
     }
@@ -388,8 +390,12 @@ fn gif_badge(rect: egui::Rect) -> egui::Rect {
         egui::vec2(32.0, 18.0),
     )
 }
-fn strip_rect(rect: egui::Rect) -> egui::Rect {
-    let height = if rect.width() < 300.0 { 68.0f32 } else { 52.0 };
+fn strip_rect(rect: egui::Rect, time_width: f32) -> egui::Rect {
+    let height = if rect.width() < 180. + time_width {
+        56.0f32
+    } else {
+        40.0
+    };
     egui::Rect::from_min_max(
         egui::pos2(rect.left(), (rect.bottom() - height).max(rect.top())),
         rect.max,
@@ -522,7 +528,12 @@ fn controls_visible(playing: &mut Playing, ui: &egui::Ui, rect: egui::Rect, focu
         playing.last_activity = now;
     }
     playing.pointer_inside = inside;
-    let forced = playing.paused
+    if !inside && !controls_focused && !(focused && playing.keyboard_controls) {
+        playing.volume_open = false;
+        return false;
+    }
+    let forced = playing.volume_open
+        || playing.paused
         || playing.ended
         || playing.failed
         || playing.texture.is_none()
@@ -541,7 +552,17 @@ fn playback_strip(
     playing: &mut Playing,
     fullscreen: bool,
 ) -> bool {
-    let strip = strip_rect(rect);
+    let time = format!(
+        "{} / {}",
+        time_label(playing.position),
+        time_label(playing.duration)
+    );
+    let time_width = ui
+        .painter()
+        .layout_no_wrap(time.clone(), egui::FontId::proportional(12.), theme::TEXT)
+        .size()
+        .x;
+    let strip = strip_rect(rect, time_width);
     ui.painter().rect_filled(
         strip,
         8,
@@ -554,24 +575,15 @@ fn playback_strip(
     );
     controls.set_clip_rect(ui.clip_rect().intersect(strip));
     controls.spacing_mut().interact_size.y = 18.0;
-    controls.spacing_mut().slider_width = (strip.width() - 8.0).max(1.0);
-    let mut position = playing.position.unwrap_or(0.0);
-    let seek = controls.add_enabled(
-        playing.duration.is_some(),
-        egui::Slider::new(&mut position, 0.0..=playing.duration.unwrap_or(1.0)).show_value(false),
+    let narrow = strip.height() > 40.;
+    let row_y = strip.top() + 8.;
+    let compact = strip.width() < 320.;
+    let seek_start = strip.left() + if compact { 62. } else { 70. };
+    let seek_end = strip.right() - if narrow { 38. } else { 44. + time_width };
+    let seek_rect = egui::Rect::from_min_max(
+        egui::pos2(seek_start, row_y),
+        egui::pos2(seek_end, row_y + 24.),
     );
-    seek.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::Role::Slider,
-            playing.duration.is_some(),
-            "Seek playback position",
-        )
-    });
-    let mut focused = seek.has_focus();
-    if seek.on_hover_text("Seek playback position").changed() {
-        playing.player.seek(position);
-    }
-    let row_y = strip.top() + 22.0;
     let button_rect = |x| egui::Rect::from_min_size(egui::pos2(x, row_y), egui::vec2(28.0, 24.0));
     let label = if playing.ended {
         "Replay"
@@ -582,7 +594,7 @@ fn playback_strip(
     };
     let play = icon_button(
         &mut controls,
-        button_rect(strip.left() + 4.0),
+        button_rect(strip.left() + if compact { 2. } else { 4. }),
         ui.scope_id().with("play"),
         label,
         if playing.ended || playing.paused {
@@ -591,19 +603,50 @@ fn playback_strip(
             Icon::Pause
         },
     );
-    focused |= play.has_focus();
+    let mut focused = play.has_focus();
     if play.clicked() {
         playing.toggle_playback();
     }
     let (muted, mut level) = playing.player.audio();
     let mute = icon_button(
         &mut controls,
-        button_rect(strip.left() + 36.0),
+        button_rect(strip.left() + if compact { 30. } else { 36. }),
         ui.scope_id().with("mute"),
         if muted { "Unmute" } else { "Mute" },
         Icon::Speaker(muted),
     );
     focused |= mute.has_focus();
+    let height = (mute.rect.top() - rect.top()).min(124.);
+    let popup = egui::Rect::from_min_size(
+        egui::pos2(mute.rect.center().x - 16., mute.rect.top() - height),
+        egui::vec2(32., height),
+    );
+    let over_popup = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| popup.contains(p)));
+    let mut changed = false;
+    if mute.hovered() || (playing.keyboard_controls && mute.has_focus()) || playing.volume_open {
+        let mut panel = ui.new_child(egui::UiBuilder::new().id_salt("volume").max_rect(popup));
+        panel.painter().rect_filled(popup, 10, theme::BG);
+        panel.spacing_mut().slider_width = (height - 8.).max(1.);
+        panel.spacing_mut().interact_size.y = 24.;
+        let volume = panel.place(
+            popup.shrink(4.),
+            egui::Slider::new(&mut level, 0.0..=100.0)
+                .vertical()
+                .show_value(false),
+        );
+        volume.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Slider, ui.is_enabled(), "Volume")
+        });
+        focused |= volume.has_focus();
+        playing.volume_open = mute.hovered()
+            || over_popup
+            || volume.dragged()
+            || (playing.keyboard_controls && (mute.has_focus() || volume.has_focus()));
+        changed = volume.changed();
+    }
+    if changed || mute.clicked() {
+        playing.player.set_audio(muted ^ mute.clicked(), level);
+    }
     let full = icon_button(
         &mut controls,
         button_rect(strip.right() - 32.0),
@@ -616,37 +659,46 @@ fn playback_strip(
         Icon::Fullscreen,
     );
     focused |= full.has_focus();
-    controls.spacing_mut().slider_width = (strip.width() - 110.0).clamp(1.0, 64.0);
-    let volume = controls.place(
-        egui::Rect::from_min_size(
-            egui::pos2(strip.left() + 70.0, row_y),
-            egui::vec2(controls.spacing().slider_width, 24.0),
-        ),
-        egui::Slider::new(&mut level, 0.0..=100.0).show_value(false),
+    let mut position = playing.position.unwrap_or(0.);
+    let mut track = controls.new_child(egui::UiBuilder::new().max_rect(seek_rect));
+    track.spacing_mut().slider_width = seek_rect.width();
+    if playing.duration.is_none() {
+        track.disable();
+    }
+    let seek = track.place(
+        seek_rect,
+        egui::Slider::new(&mut position, 0.0..=playing.duration.unwrap_or(1.)).show_value(false),
     );
-    focused |= volume.has_focus();
-    volume.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, "Volume"));
-    if volume.on_hover_text("Volume (0–100%)").changed() || mute.clicked() {
-        playing.player.set_audio(muted ^ mute.clicked(), level);
+    seek.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Slider,
+            playing.duration.is_some(),
+            "Seek playback position",
+        )
+    });
+    #[cfg(test)]
+    {
+        assert!(strip.contains_rect(seek.rect));
+        assert!(seek.rect.left() >= mute.rect.right() && seek.rect.right() <= seek_end + 0.5);
+        assert!((seek.rect.center().y - row_y - 12.).abs() < 1.);
+    }
+    focused |= seek.has_focus();
+    if seek.on_hover_text("Seek playback position").changed() {
+        playing.player.seek(position);
     }
     playing.controls_focused = focused;
-    let narrow = strip.width() < 300.0;
     controls.painter().text(
         if narrow {
             egui::pos2(strip.center().x, strip.bottom() - 10.0)
         } else {
-            egui::pos2(strip.right() - 40.0, row_y + 12.0)
+            egui::pos2(strip.right() - 38.0, row_y + 12.0)
         },
         if narrow {
             egui::Align2::CENTER_CENTER
         } else {
             egui::Align2::RIGHT_CENTER
         },
-        format!(
-            "{} / {}",
-            time_label(playing.position),
-            time_label(playing.duration)
-        ),
+        time,
         egui::FontId::proportional(12.0),
         theme::TEXT,
     );
@@ -1562,39 +1614,103 @@ impl MediaUi {
     }
     pub fn attachments(&mut self, ui: &mut egui::Ui, post: &str, media: &[Media]) {
         if media.len() > 1 && media.iter().all(|m| m.kind == MediaKind::Photo) {
-            for (row, pair) in media.chunks(2).enumerate() {
-                let gap = if pair.len() == 2 { 8.0 } else { 0.0 };
-                let ratio: f32 = pair.iter().map(|m| m.aspect).sum();
-                let height = ((ui.available_width() - gap).max(1.) / ratio)
-                    .min(if media.len() > 2 { 320. } else { 480. });
-                let size = egui::vec2(height * ratio + gap, height);
-                let (_, area) = ui.allocate_space(egui::vec2(ui.available_width(), height));
-                let mut left = area.center().x - size.x / 2.;
-                for (col, item) in pair.iter().enumerate() {
-                    let index = row * 2 + col;
-                    let rect = egui::Rect::from_min_size(
-                        egui::pos2(left, area.top()),
-                        egui::vec2(height * item.aspect, height),
-                    );
-                    left = rect.right() + gap;
-                    self.paint(ui, rect, item.preview.as_deref(), false);
-                    let response = ui.interact(
-                        rect,
-                        ui.scope_id().with((post, index)),
-                        egui::Sense::click(),
-                    );
-                    response.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::Role::Button,
-                            true,
-                            format!("Enlarge image: {}", item.alt),
-                        )
-                    });
-                    if response.clicked() && self.preview.is_none() {
-                        self.open_gallery(ui, &response, media, index);
-                    }
+            let width = ui.available_width().max(1.);
+            let gaps = 8. * (media.len() - 1) as f32;
+            let ratio: f32 = media.iter().map(|m| m.aspect).sum();
+            let height =
+                ((width - gaps) / ratio).clamp(240., if media.len() > 2 { 320. } else { 480. });
+            let overflow = (height * ratio + gaps - width).max(0.);
+            let (_, area) = ui.allocate_space(egui::vec2(width, height));
+            let id = ui.scope_id().with((post, "photo strip"));
+            let target = ui
+                .data_mut(|d| d.get_temp::<f32>(id).unwrap_or_default())
+                .min(overflow);
+            let offset = ui
+                .ctx()
+                .animate_value_with_time(id, target, ui.style().animation_time)
+                .clamp(0., overflow);
+            let clip = ui.clip_rect();
+            ui.set_clip_rect(clip.intersect(area));
+            let mut left = area.left() - offset;
+            for (index, item) in media.iter().enumerate() {
+                let rect = egui::Rect::from_min_size(
+                    egui::pos2(left, area.top()),
+                    egui::vec2(height * item.aspect, height),
+                );
+                left = rect.right() + 8.;
+                if !rect.intersects(area) {
+                    continue;
+                }
+                self.paint(ui, rect, item.preview.as_deref(), false);
+                let response = ui.interact(
+                    rect.intersect(area),
+                    ui.scope_id().with((post, index)),
+                    egui::Sense::click(),
+                );
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Button,
+                        ui.is_enabled(),
+                        format!("Enlarge image: {}", item.alt),
+                    )
+                });
+                if response.clicked() && self.preview.is_none() {
+                    self.open_gallery(ui, &response, media, index);
                 }
             }
+            for (dir, edge, label) in [
+                (-1., area.left(), "Previous photos"),
+                (1., area.right(), "Next photos"),
+            ] {
+                if (if dir < 0. { offset } else { overflow - offset }) < 0.5 {
+                    continue;
+                }
+                for i in 0..32 {
+                    let x = edge - dir * (2. * i as f32 + 1.);
+                    ui.painter().rect_filled(
+                        egui::Rect::from_center_size(
+                            egui::pos2(x, area.center().y),
+                            egui::vec2(2., height),
+                        ),
+                        0,
+                        theme::BG.gamma_multiply(0.65 * (1. - i as f32 / 32.)),
+                    );
+                }
+                let center = egui::pos2(edge - dir * 26., area.center().y);
+                let button = ui.interact(
+                    egui::Rect::from_center_size(center, egui::Vec2::splat(44.)),
+                    id.with(label),
+                    egui::Sense::click(),
+                );
+                button.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
+                });
+                let color = if button.hovered() || button.has_focus() {
+                    theme::ACCENT
+                } else {
+                    theme::TEXT
+                };
+                ui.painter().circle_filled(center, 18., theme::BG);
+                ui.painter().add(egui::Shape::line(
+                    vec![
+                        center + egui::vec2(-dir * 3., -7.),
+                        center + egui::vec2(dir * 4., 0.),
+                        center + egui::vec2(-dir * 3., 7.),
+                    ],
+                    egui::Stroke::new(2., color),
+                ));
+                if button
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(label)
+                    .clicked()
+                {
+                    ui.data_mut(|d| {
+                        d.insert_temp(id, (target + dir * width * 0.8).clamp(0., overflow))
+                    });
+                    ui.ctx().request_repaint();
+                }
+            }
+            ui.set_clip_rect(clip);
             for item in media {
                 if let Some(url) = &item.preview
                     && let Some(error) = self.failures.get(url).cloned()
@@ -1629,7 +1745,7 @@ impl MediaUi {
             width / media.aspect
         };
         let (id, row) = ui.allocate_space(egui::vec2(available, height));
-        let rect = egui::Rect::from_center_size(row.center(), egui::vec2(width, height));
+        let rect = egui::Rect::from_min_size(row.min, egui::vec2(width, height));
         let response = ui.interact(rect, id, egui::Sense::click());
         let visible = self.viewport_visible && ui.is_rect_visible(rect);
         if media.kind == MediaKind::Photo {
@@ -1778,7 +1894,7 @@ impl MediaUi {
                         visible,
                         ui.style().animation_time,
                     );
-                    if opacity > 0.0 {
+                    if opacity > 0.0 && (visible || playing.pointer_inside) {
                         overlay.set_opacity(opacity);
                         if !visible {
                             overlay.disable();
@@ -1924,6 +2040,7 @@ mod tests {
             last_activity: 0.0,
             pointer_inside: false,
             controls_focused: false,
+            volume_open: false,
             keyboard_controls: false,
         }
     }
@@ -1939,6 +2056,12 @@ mod tests {
                 vec![egui::Event::PointerMoved(egui::pos2(40.0, 40.0))],
                 false,
                 true,
+            ),
+            (
+                0.1,
+                vec![egui::Event::PointerMoved(egui::pos2(330., 20.))],
+                false,
+                false,
             ),
             (2.1, vec![], false, false),
             (
@@ -2505,10 +2628,7 @@ mod tests {
                 },
                 |ui| {
                     ui.set_width(1440.0);
-                    rect = egui::Rect::from_min_size(
-                        ui.cursor().min + egui::vec2(240.0, 0.0),
-                        egui::vec2(960.0, 480.0),
-                    );
+                    rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(960.0, 480.0));
                     media.attachment(ui, name, &video);
                 },
             );
@@ -2533,10 +2653,19 @@ mod tests {
         assert_eq!(media.video.as_ref().unwrap().player.audio(), (true, 37.5));
         frame(&mut media, "first", vec![key(egui::Key::Space)]);
         assert!(media.video.as_ref().unwrap().paused);
-        let strip = strip_rect(rect);
-        click(&mut media, strip.min + egui::vec2(50.0, 34.0));
+        let strip = strip_rect(rect, 60.);
+        click(&mut media, strip.min + egui::vec2(50.0, 20.0));
         assert_eq!(media.audio(), (false, 37.5));
-        click(&mut media, strip.min + egui::vec2(114.0, 34.0));
+        assert!(media.video.as_ref().unwrap().volume_open);
+        let target = strip.min + egui::vec2(50., -90.);
+        frame(&mut media, "first", vec![egui::Event::PointerMoved(target)]);
+        click(&mut media, target);
+        frame(
+            &mut media,
+            "first",
+            vec![egui::Event::PointerMoved(rect.center())],
+        );
+        assert!(!media.video.as_ref().unwrap().volume_open);
         let audio = media.audio();
         assert!(!audio.0 && audio.1 > 50.0);
         assert!(
@@ -2614,11 +2743,25 @@ mod tests {
         media.stop();
     }
     #[test]
+    fn portrait_seek_stays_between_volume_and_time() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let media = cached_preview(&ctx);
+        let mut playing = idle_video(&media, &ctx);
+        for width in [160., 202., 245., 270., 320., 640.] {
+            ctx.run_ui(Default::default(), |ui| {
+                let rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, 480.));
+                playback_strip(ui, rect, &mut playing, false);
+            })
+            .drop_without_applying_deltas();
+        }
+    }
+    #[test]
     fn compact_strip_and_discreet_gif_geometry() {
         for width in [160.0, 202.0, 299.0, 300.0, 640.0, 860.0] {
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 480.0));
-            let strip = strip_rect(rect);
-            assert_eq!(strip.height(), if width < 300.0 { 68.0 } else { 52.0 });
+            let strip = strip_rect(rect, 60.);
+            assert_eq!(strip.height(), if width < 240.0 { 56.0 } else { 40.0 });
             assert!(rect.contains_rect(strip));
             let tag = gif_badge(rect);
             assert!(rect.contains_rect(tag));
@@ -2872,12 +3015,12 @@ mod tests {
         assert_eq!(cells, 3);
     }
     #[test]
-    fn wide_grid_preserves_full_texture_and_centers_square_cells() {
+    fn wide_grid_preserves_full_texture_and_left_aligns_rows() {
         let ctx = egui::Context::default();
         let mut media = cached_preview(&ctx);
         let mut photo = crate::sample::page(false).posts[1].media[0].clone();
         photo.aspect = 1.;
-        let mut center = 0.;
+        let mut left = 0.;
         let output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -2888,7 +3031,7 @@ mod tests {
             },
             |ui| {
                 ui.set_width(1360.);
-                center = ui.cursor().min.x + 680.;
+                left = ui.cursor().min.x;
                 media.attachments(ui, "square", &vec![photo.clone(); 4]);
             },
         );
@@ -2909,7 +3052,91 @@ mod tests {
             );
             assert!((rect.aspect_ratio() - 1.5).abs() < 0.01);
         }
-        assert!(((images[0].0.right() + images[1].0.left()) / 2. - center).abs() < 1.);
+        assert!((images[0].0.left() - left).abs() < 1.);
+        assert!(
+            images
+                .iter()
+                .all(|(rect, _)| rect.top() == images[0].0.top())
+        );
+    }
+    #[test]
+    fn portraits_share_a_row_when_wide_and_open_the_last_photo() {
+        for count in [3, 4] {
+            let ctx = egui::Context::default();
+            let mut media = cached_preview(&ctx);
+            let mut photo = crate::sample::page(false).posts[1].media[0].clone();
+            photo.aspect = 0.5;
+            let photos = vec![photo; count];
+            let mut target = egui::Pos2::ZERO;
+            for (width, click) in [
+                (300., None),
+                (780., None),
+                (780., Some(true)),
+                (780., Some(false)),
+            ] {
+                let input = egui::RawInput {
+                    events: click.map_or_else(Vec::new, |pressed| pointer(target, pressed)),
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| {
+                    ui.set_width(width);
+                    let start = ui.cursor().min;
+                    target = start + egui::vec2((count - 1) as f32 * 168. + 80., 100.);
+                    media.attachments(ui, "portraits", &photos);
+                    assert!(ui.min_rect().height() <= 320.);
+                })
+                .drop_without_applying_deltas();
+            }
+            assert_eq!(media.preview.as_ref().unwrap().selected, count - 1);
+        }
+    }
+    #[test]
+    fn mixed_strip_arrows_slide_without_opening_gallery() {
+        let ctx = egui::Context::default();
+        let mut media = cached_preview(&ctx);
+        let photos = [1., 1.78, 0.87, 1.].map(|aspect| Media {
+            kind: MediaKind::Photo,
+            preview: Some("sample:photo".into()),
+            playback: None,
+            alt: String::new(),
+            aspect,
+        });
+        let mut origin = egui::Pos2::ZERO;
+        for (time, x, pressed) in [
+            (0., 0., None),
+            (0.1, 874., Some(true)),
+            (0.2, 874., Some(false)),
+            (0.3, 0., None),
+            (1., 0., None),
+            (1.1, 26., Some(true)),
+            (1.2, 26., Some(false)),
+        ] {
+            let events =
+                pressed.map_or_else(Vec::new, |down| pointer(origin + egui::vec2(x, 120.), down));
+            ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(900.);
+                    origin = ui.cursor().min;
+                    media.attachments(ui, "mixed", &photos);
+                    assert!(ui.min_rect().height() <= 320.);
+                    let id = ui.scope_id().with(("mixed", "photo strip"));
+                    let offset = ui.data_mut(|d| d.get_temp::<f32>(id).unwrap_or_default());
+                    if time == 1. {
+                        assert!(offset > 0.);
+                    }
+                    if time == 1.2 {
+                        assert_eq!(offset, 0.);
+                    }
+                },
+            )
+            .drop_without_applying_deltas();
+            assert!(!media.preview_open());
+        }
     }
     #[test]
     fn single_and_every_grid_photo_are_clickable() {
@@ -2930,22 +3157,14 @@ mod tests {
                 let mut origin = egui::Pos2::ZERO;
                 for frame in 0..3 {
                     let position = origin
-                        + if count == 1 {
-                            egui::vec2(60.0, 60.0)
-                        } else {
-                            egui::vec2(
-                                if count == 3 && index == 2 {
-                                    320.
-                                } else {
-                                    (index % 2) as f32 * 324.0 + 60.0
-                                },
-                                (index / 2) as f32 * (316.0 / 1.5 + 8.) + 60.0,
-                            )
-                        };
+                        + egui::vec2(
+                            index as f32 * (if count == 2 { 728. } else { 488. }) + 60.,
+                            60.,
+                        );
                     let input = egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
-                            egui::vec2(800.0, 600.0),
+                            egui::vec2(2000.0, 600.0),
                         )),
                         time: Some(frame as f64 * 0.02),
                         events: if frame == 0 {
@@ -2956,7 +3175,7 @@ mod tests {
                         ..Default::default()
                     };
                     ctx.run_ui(input, |ui| {
-                        ui.set_width(640.0);
+                        ui.set_width(1944.0);
                         origin = ui.cursor().min;
                         media.attachments(ui, "post", &photos);
                         media.show_preview(&ctx);
@@ -2973,7 +3192,7 @@ mod tests {
                         let input = egui::RawInput {
                             screen_rect: Some(egui::Rect::from_min_size(
                                 egui::Pos2::ZERO,
-                                egui::vec2(800.0, 600.0),
+                                egui::vec2(2000.0, 600.0),
                             )),
                             time: Some(0.1 + frame as f64 * 0.02),
                             events: if frame == 2 {
@@ -2984,7 +3203,7 @@ mod tests {
                             ..Default::default()
                         };
                         ctx.run_ui(input, |ui| {
-                            ui.set_width(640.0);
+                            ui.set_width(1944.0);
                             if frame == 1 {
                                 ui.ctx().memory_mut(|m| {
                                     m.request_focus(ui.scope_id().with(("post", index)))
@@ -3036,6 +3255,7 @@ mod tests {
                     last_activity: 0.0,
                     pointer_inside: false,
                     controls_focused: false,
+                    volume_open: false,
                     keyboard_controls: false,
                 });
                 for state in 0..4 {

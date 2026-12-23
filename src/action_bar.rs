@@ -6,10 +6,86 @@ use std::sync::LazyLock;
 static MUTED: LazyLock<Color32> = LazyLock::new(|| Color32::from_hex("#b8ac94").unwrap());
 static GREEN: LazyLock<Color32> = LazyLock::new(|| Color32::from_hex("#a8b665").unwrap());
 
+pub(super) fn repost_mark(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(20., 20.), egui::Sense::hover());
+    Icon::Repost.draw(ui.painter(), rect.center(), Stroke::new(1.7, *GREEN), 0.);
+}
+
+pub(super) fn activity(
+    ui: &mut egui::Ui,
+    media: &mut crate::media::MediaUi,
+    post: &Post,
+    enabled: bool,
+) -> bool {
+    let (r, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 100.), egui::Sense::click());
+    let p = ui.painter();
+    p.rect_filled(
+        r,
+        12,
+        if response.hovered() || response.has_focus() {
+            theme::RAISED
+        } else {
+            theme::SURFACE
+        },
+    );
+    let mut x = r.left() + 20.;
+    for (icon, count, label, color) in [
+        (Icon::Heart, post.likes, "like", theme::ACCENT),
+        (Icon::Repost, post.reposts, "repost", *GREEN),
+    ] {
+        if count == 0 {
+            continue;
+        }
+        icon.draw(p, egui::pos2(x, r.top() + 23.), Stroke::new(1.8, color), 1.);
+        let bounds = p.text(
+            egui::pos2(x + 16., r.top() + 23.),
+            egui::Align2::LEFT_CENTER,
+            format!("{count} {label}{}", if count == 1 { "" } else { "s" }),
+            egui::FontId::proportional(15.),
+            color,
+        );
+        x = bounds.right() + 30.;
+    }
+    let preview = post.media.first().and_then(|m| m.preview.as_deref());
+    let width = r.width() - if preview.is_some() { 116. } else { 32. };
+    p.galley(
+        r.min + vec2(16., 42.),
+        crate::text_links::single_line(ui, &post.text, 15., width),
+        theme::TEXT,
+    );
+    p.text(
+        r.min + vec2(16., 68.),
+        egui::Align2::LEFT_TOP,
+        crate::short_timestamp(&post.created),
+        egui::FontId::proportional(13.),
+        theme::DIM,
+    );
+    if preview.is_some() {
+        media.paint(
+            ui,
+            egui::Rect::from_min_size(r.right_top() + vec2(-84., 14.), vec2(72., 72.)),
+            preview,
+            false,
+        );
+    }
+    response.widget_info(|| {
+        WidgetInfo::labeled(
+            egui::Role::Button,
+            enabled,
+            format!(
+                "{} likes, {} reposts: {}",
+                post.likes, post.reposts, post.text
+            ),
+        )
+    });
+    enabled && response.clicked()
+}
+
 pub(super) fn show(ui: &mut egui::Ui, post: &Post, enabled: bool) -> Option<PostAction> {
     ui.add_enabled_ui(enabled, |ui| {
         let (id, row) = ui.allocate_space(vec2(ui.available_width(), 44.0));
-        let width = row.width() / 3.0;
+        let width = (row.width() / 3.0).min(96.0);
         let button = |column: usize, icon, count, label, selected, accent| {
             let min = row.min + vec2(column as f32 * width, 0.0);
             let rect = egui::Rect::from_min_size(min, vec2(width, row.height()));
